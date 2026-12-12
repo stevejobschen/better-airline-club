@@ -127,16 +127,20 @@ Every issue below was verified line-by-line against `patsonluk/airline`.
 - [x] Restore `isRefresh` forwarding in `updatePlanLinkInfo`, clickable rival rows (`showRivalsCanvas` + `populateNavigation`), `.viewLinkEvent` button state, `#linksCanvas .noLinkTips`, `cancelPlanLink` null guard, and `#planLinkServiceLevel` observer guard.
 - [x] Update `@downloadURL`/`@updateURL` to `stevejobschen/better-airline-club` and fix `instant_negotiations.js` `@match` pattern (`v1.0.1`).
 
-### Phase 2 — Performance & UX
-- Make `loadLinksTable` render immediately and progressively hydrate `Transit Pax` with bounded concurrency + cycle-scoped cache.
-- Persist Airplane Market filter settings & Links Table sort/filter preferences in `localStorage`.
+### Phase 2 — Performance & UX *(Completed in `v2.4.0`)*
+- [x] Make `loadLinksTable` render immediately and progressively hydrate `Transit Pax` with bounded concurrency (`TRANSIT_PAX_CONCURRENCY = 5`), in-flight deduplication, cycle-scoped caching (shared with `loadLinkSurvey`, cleared on `cycleCompleted`), zero-pax skipping, stale-load cancellation, and single final re-sort when sorted by `transitPax`.
+- [x] Replace unbounded Airplane Market circulation stats request storm with bounded-concurrency batching (`MODEL_STATS_CONCURRENCY = 6`), fix `0`-circulation falsy cache miss, and render models immediately with `…` placeholders when `min_circulation === 0`.
+- [x] Persist Links Table sort preference (`bac_links_table_sort_v1`) and Airplane Market filter/sort settings (`bac_airplane_market_prefs_v1`, preserving live `activeAirline.oilPrice` auto-fill unless user-edited) in `localStorage`, plus a compact **Reset** button.
 
-### Phase 3 — High-Value Feature Enhancements (Enabled by Game APIs)
+### Phase 3a — Smart Pricing & What-If Simulator *(Completed in standalone `smart_pricing.user.js` `v1.0.0`)*
+- [x] **Smart Pricing Helper & Optimal Price Estimator (`smart_pricing.user.js`)**:
+  - Live `% of standard price` badges and exact airport `expectedQuality` (`Y/J/F`) via `GET /airlines/:id/expectedQuality/:from/:to/:query`.
+  - Game-accurate perceived-cost parity vs rivals (`FlightPreference.scala`), affordability ceiling (`PassengerSimulation.scala`), passenger preference weighting (`link-composition`), and historical anchoring + log-log elasticity calibration (`link-consumptions`), with safe `+5%..+10%` probes on `100% LF` demand-censored routes.
+- [x] **Interactive Multi-Class Profit & Cost What-If Simulator (`smart_pricing.user.js`)**:
+  - Exact multi-class `crewCost` (`1x/2x/3x`), `loungeCost` (`$100`/J+F pax per active lounge), star-tier `inflightCost` comparison (`1★–5★`), oil-adjusted fuel (`0.7 + 0.3 * LF`), SQ cost, exact Breakeven LF, and interactive **Test Oil `$/bbl`**, **Cost Δ `$/wk`**, and **Cost Δ `$/pax`** overrides.
+
+### Phase 3b — Additional Feature Enhancements (Enabled by Game APIs)
 - **Routes Table Filtering & Summary Footer**: Filter by hub/base, aircraft model, negative profit, low LF (`< 50%` revocation risk), or high transit share; add totals/averages footer row.
 - **Revocation Risk Badges**: Highlight routes with `< 50%` LF and active alerts from `GET /airlines/:id/alerts` before licenses are revoked.
-- **Smart Pricing Helper (Link Details / Plan Link)**:
-  - Display current ticket price as `% of standard price` (just like Flight Research) and show passenger `expectedQuality` via `GET /airlines/:id/expectedQuality/:from/:to/:query`.
-  - Replace the dead `#doAutomaticPriceUpdate` stub with an explicit, opt-in price-adjust UI (e.g., `-5%` / `+5%` or set to `% of standard price`).
-- **True Multi-Class Cost & Profit Preview in Plan Link**: Use actual assigned airplane cabin configuration (`economy`/`business`/`first`) for `crewCost` (`resourceMultiplier` 1/2/3), `loungeCost` (`$20/biz+first pax` per lounge), and projected revenue/profit at chosen prices.
 - **Used Airplane Deal Evaluator**: In `#usedAirplaneTable`, compute effective payback / condition-adjusted discount vs new discounted price to surface bargain used aircraft.
 - **Base Office Staff Overview**: Surface per-base staff headroom / overtime cost from `GET /airlines/:id/office-capacity` when planning routes or viewing the Routes table.

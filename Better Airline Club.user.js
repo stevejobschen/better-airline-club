@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         [BETA] BAC with H/T/D/T
 // @namespace    http://tampermonkey.net/
-// @version      2.3.0
+// @version      2.4.0
 // @description  Enhances airline-club.com and v2.airline-club.com airline management game (protip: Sign into your 2 accounts with one on each domain to avoid extra logout/login). Install this script with automatic updates by first installing TamperMonkey/ViolentMonkey/GreaseMonkey and installing it as a userscript.
 // @author       Maintained by Fly or die (BAC by Aphix/Torus @ https://gist.github.com/aphix/fdeeefbc4bef1ec580d72639bbc05f2d) (original "Cost Per PAX" portion by Alrianne @ https://github.com/wolfnether/Airline_Club_Mod/) (SQ cost by Toast @ https://pastebin.com/9QrdnNKr) (Default price % and fuel calculation from bleu0/Pineapple Air) (With help from Gemini 2.0 and 2.5)
 // @match        https://*.airline-club.com/*
@@ -38,6 +38,8 @@ var DEFAULT_ASSUMED_ECONOMY_TICKET_PRICE = 120;
 var DEFAULT_MAX_SCHEDULED_FILTER = 0;
 var DEFAULT_FUEL_PRICE = 60;
 var DEFAULT_MARKET_AIRPORT_SIZE = 7; // Assumed airport size on both ends when estimating generic Airplane Market fees
+var TRANSIT_PAX_CONCURRENCY = 5; // Max simultaneous related-link-consumption requests during progressive hydration
+var MODEL_STATS_CONCURRENCY = 6; // Max simultaneous airplane model circulation stats requests
 
 var MAIN_PANEL_WIDTH = '62%'; // Percent of screen for all the main (left-side) tables with lists (flight/airplane/etc)
 var SIDE_PANEL_WIDTH = '38%'; // Percent of screen for all the right-side details (usually linked with whatever is selected in the main/left panel, e.g. flight details)
@@ -562,10 +564,64 @@ function _request(url, method = 'GET', data = undefined) {
 }
 
 var cachedMaintenanceFactorState = { airlineId: null, cycle: null, factor: null, promise: null };
+var originBreakdownCacheState = { airlineId: null, cycle: null, entries: new Map(), inFlight: new Map() };
+
+const LINKS_TABLE_SORT_STORAGE_KEY = 'bac_links_table_sort_v1';
+const AIRPLANE_MARKET_PREFS_STORAGE_KEY = 'bac_airplane_market_prefs_v1';
+
+function safeLocalStorageGetJson(key, fallback = null) {
+    try {
+        const raw = localStorage.getItem(key);
+        if (!raw) {
+            return fallback;
+        }
+        return JSON.parse(raw);
+    } catch (e) {
+        return fallback;
+    }
+}
+
+function safeLocalStorageSetJson(key, value) {
+    try {
+        localStorage.setItem(key, JSON.stringify(value));
+    } catch (e) {
+        // Ignore storage quota / private-mode errors
+    }
+}
+
+function safeLocalStorageRemove(key) {
+    try {
+        localStorage.removeItem(key);
+    } catch (e) {
+        // Ignore storage errors
+    }
+}
+
+async function runWithConcurrency(items, concurrency, worker, shouldContinue = () => true) {
+    if (!Array.isArray(items) || items.length === 0) {
+        return;
+    }
+    const maxWorkers = Math.max(1, Math.min(concurrency || 1, items.length));
+    let nextIndex = 0;
+
+    async function runWorker() {
+        while (nextIndex < items.length && shouldContinue()) {
+            const currentIndex = nextIndex++;
+            await worker(items[currentIndex], currentIndex);
+        }
+    }
+
+    const workers = [];
+    for (let i = 0; i < maxWorkers; i++) {
+        workers.push(runWorker());
+    }
+    await Promise.all(workers);
+}
 
 function invalidateAirlineCaches() {
     cachedFundingProjectionState = { airlineId: null, targetSq: null, cycle: null, value: null };
     cachedMaintenanceFactorState = { airlineId: null, cycle: null, factor: null, promise: null };
+    originBreakdownCacheState = { airlineId: null, cycle: null, entries: new Map(), inFlight: new Map() };
 }
 
 function getCachedMaintenanceFactorSync() {
@@ -755,9 +811,68 @@ function _getOriginBreakdownFromPassengerMap(passengerMap, linkId) {
     };
 }
 
+function _ensureOriginBreakdownCacheScope(airlineId) {
+    const cycleKey = getCurrentCycle();
+    if (originBreakdownCacheState.airlineId !== airlineId || originBreakdownCacheState.cycle !== cycleKey) {
+        originBreakdownCacheState = {
+            airlineId,
+            cycle: cycleKey,
+            entries: new Map(),
+            inFlight: new Map(),
+        };
+    }
+    return originBreakdownCacheState;
+}
+
+function _getCachedOriginBreakdownSync(airlineId, linkId) {
+    const cache = _ensureOriginBreakdownCacheScope(airlineId);
+    return cache.entries.has(linkId) ? cache.entries.get(linkId) : null;
+}
+
 async function _loadOriginBreakdownForLink(airlineId, linkId) {
-    const passengerMap = await _request(`airlines/${airlineId}/related-link-consumption/${linkId}?cycleDelta=0&economy=true&business=true&first=true`);
-    return _getOriginBreakdownFromPassengerMap(passengerMap, linkId);
+    const cache = _ensureOriginBreakdownCacheScope(airlineId);
+    if (cache.entries.has(linkId)) {
+        return cache.entries.get(linkId);
+    }
+    if (cache.inFlight.has(linkId)) {
+        return cache.inFlight.get(linkId);
+    }
+
+    const fetchPromise = _request(`airlines/${airlineId}/related-link-consumption/${linkId}?cycleDelta=0&economy=true&business=true&first=true`)
+        .then(passengerMap => {
+            const breakdown = _getOriginBreakdownFromPassengerMap(passengerMap, linkId);
+            if (originBreakdownCacheState === cache) {
+                cache.entries.set(linkId, breakdown);
+                cache.inFlight.delete(linkId);
+            }
+            return breakdown;
+        })
+        .catch(error => {
+            if (originBreakdownCacheState === cache) {
+                cache.inFlight.delete(linkId);
+            }
+            throw error;
+        });
+
+    cache.inFlight.set(linkId, fetchPromise);
+    return fetchPromise;
+}
+
+function _formatTransitCellContent(link) {
+    if (link.transitPaxLoaded === false) {
+        return {
+            text: '…',
+            title: 'Loading transit pax...',
+        };
+    }
+    const transitPax = Number.isFinite(link.transitPax) ? link.transitPax : 0;
+    const transitPaxPercent = link.totalPassengers > 0 ? ((transitPax / link.totalPassengers) * 100) : 0;
+    const homeTransitPax = Number.isFinite(link.homeTransitPax) ? link.homeTransitPax : 0;
+    const destinationTransitPax = Number.isFinite(link.destinationTransitPax) ? link.destinationTransitPax : 0;
+    return {
+        text: `${commaSeparateNumber(transitPax)} (${transitPaxPercent.toFixed(1)}%)`,
+        title: `Transit pax ${commaSeparateNumber(transitPax)} (${transitPaxPercent.toFixed(1)}% of all pax) | H-T: ${commaSeparateNumber(homeTransitPax)} | D-T: ${commaSeparateNumber(destinationTransitPax)}`,
+    };
 }
 
 function _getDefaultLinksTableColumnWidths() {
@@ -1444,26 +1559,28 @@ function launch(){
             favoriteIcon.hide()
         }
 
-        if (opts && opts.totalOnly && model.in_use  && model.in_use !== -1) {
+        if (opts && opts.totalOnly && Number.isFinite(model.in_use) && model.in_use >= 0) {
+            modelInfo.in_use = model.in_use;
             return;
         }
 
-        if (opts && opts.totalOnly && cachedTotalsById[model.id]) {
+        if (opts && opts.totalOnly && cachedTotalsById[model.id] !== undefined) {
             model.in_use = cachedTotalsById[model.id];
+            modelInfo.in_use = cachedTotalsById[model.id];
             return;
         }
 
         const stats = await _request(url);
 
         if (opts && opts.totalOnly) {
-            cachedTotalsById[model.id] = model.in_use = stats.total;
+            cachedTotalsById[model.id] = model.in_use = modelInfo.in_use = stats.total;
             return;
         }
 
         updateTopOperatorsTable(stats)
         $('#airplaneCanvas .total').text(stats.total)
 
-        cachedTotalsById[model.id] = model.in_use = stats.total;
+        cachedTotalsById[model.id] = model.in_use = modelInfo.in_use = stats.total;
 
         if (stats.favorite === undefined) {
             return;
@@ -1496,8 +1613,9 @@ function launch(){
             ? widths
             : _getDefaultLinksTableColumnWidths();
         const previousSelectedHeader = $('#linksTableSortHeader .cell.selected').first();
-        const sortProperty = selectedSortProperty || previousSelectedHeader.data('sort-property') || 'profit';
-        const sortOrder = selectedSortOrder || previousSelectedHeader.data('sort-order') || 'descending';
+        const savedSort = safeLocalStorageGetJson(LINKS_TABLE_SORT_STORAGE_KEY, null);
+        const sortProperty = selectedSortProperty || (savedSort && savedSort.sortProperty) || previousSelectedHeader.data('sort-property') || 'profit';
+        const sortOrder = selectedSortOrder || (savedSort && savedSort.sortOrder) || previousSelectedHeader.data('sort-order') || 'descending';
 
         $('#linksCanvas .mainPanel').css({width: MAIN_PANEL_WIDTH});
         $('#linksCanvas .sidePanel').css({width: SIDE_PANEL_WIDTH});
@@ -1558,36 +1676,108 @@ function launch(){
         }
     }
 
+    let linksTableLoadToken = 0;
+
+    function _updateTransitCellInDom(link) {
+        const $cell = $(`#linksCanvas #linksTable .table-row[data-link-id="${link.id}"] .bac-transit-cell`);
+        if (!$cell.length) {
+            return;
+        }
+        const transitDisplay = _formatTransitCellContent(link);
+        $cell.text(transitDisplay.text).attr('title', transitDisplay.title);
+    }
+
     unsafeWindow.loadLinksTable = async function loadLinksTable() {
-        const fundingProjection = await getFundingProjection(activeAirline.id);
-        const links = await _request(`airlines/${activeAirline.id}/links-details`);
+        const loadToken = ++linksTableLoadToken;
+        const airlineId = activeAirline.id;
 
-        await Promise.all(links.map(async link => {
-            const [staffInfo, originBreakdown] = await Promise.all([
-                _getOvertimeAndStaffInfoForLink(link),
-                _loadOriginBreakdownForLink(activeAirline.id, link.id).catch(error => {
-                    console.error(`Unable to load origin breakdown for link ${link.id}`, error);
-                    return _getDefaultOriginBreakdown();
-                }),
-            ]);
+        const [fundingProjection, links] = await Promise.all([
+            getFundingProjection(airlineId),
+            _request(`airlines/${airlineId}/links-details`),
+        ]);
 
-            link.staffInfo = staffInfo;
-            link.homeTransitPax = originBreakdown.homeTransitPax;
-            link.destinationTransitPax = originBreakdown.destinationTransitPax;
-            link.transitPax = originBreakdown.totalTransitPax;
-        }))
+        if (loadToken !== linksTableLoadToken) {
+            return;
+        }
+
+        const linksNeedingTransit = [];
+
+        for (const link of links) {
+            link.staffInfo = {
+                staffBreakdown: calculateOfficeStaffBreakdown(
+                    link.fromAirportId,
+                    link.flightType,
+                    link.frequency,
+                    link.capacity.total,
+                    activeAirline
+                ),
+            };
+            _populateDerivedFieldsOnLink(link, fundingProjection);
+
+            const cachedOrigin = _getCachedOriginBreakdownSync(airlineId, link.id);
+            if (cachedOrigin) {
+                link.homeTransitPax = cachedOrigin.homeTransitPax;
+                link.destinationTransitPax = cachedOrigin.destinationTransitPax;
+                link.transitPax = cachedOrigin.totalTransitPax;
+                link.transitPaxLoaded = true;
+            } else if (link.totalPassengers <= 0) {
+                link.homeTransitPax = 0;
+                link.destinationTransitPax = 0;
+                link.transitPax = 0;
+                link.transitPaxLoaded = true;
+            } else {
+                link.homeTransitPax = 0;
+                link.destinationTransitPax = 0;
+                link.transitPax = 0;
+                link.transitPaxLoaded = false;
+                linksNeedingTransit.push(link);
+            }
+        }
 
         _updateChartOptionsIfNeeded();
-        updateCustomLinkTableHeader();
+        unsafeWindow.updateCustomLinkTableHeader();
         updateLoadedLinks(links);
 
-        $.each(links, (key, link) => _populateDerivedFieldsOnLink(link, fundingProjection));
-
         var selectedSortHeader = $('#linksTableSortHeader .cell.selected');
-        updateLinksTable(
+        unsafeWindow.updateLinksTable(
             selectedSortHeader.data('sort-property') || 'profit',
             selectedSortHeader.data('sort-order') || 'descending'
-        )
+        );
+
+        if (linksNeedingTransit.length === 0) {
+            return;
+        }
+
+        // Progressively hydrate uncached Transit Pax with bounded concurrency and cycle-scoped caching
+        runWithConcurrency(
+            linksNeedingTransit,
+            TRANSIT_PAX_CONCURRENCY,
+            async link => {
+                const originBreakdown = await _loadOriginBreakdownForLink(airlineId, link.id).catch(error => {
+                    console.error(`Unable to load origin breakdown for link ${link.id}`, error);
+                    return _getDefaultOriginBreakdown();
+                });
+
+                if (loadToken !== linksTableLoadToken) {
+                    return;
+                }
+
+                link.homeTransitPax = originBreakdown.homeTransitPax;
+                link.destinationTransitPax = originBreakdown.destinationTransitPax;
+                link.transitPax = originBreakdown.totalTransitPax;
+                link.transitPaxLoaded = true;
+                _updateTransitCellInDom(link);
+            },
+            () => loadToken === linksTableLoadToken
+        ).then(() => {
+            if (loadToken !== linksTableLoadToken) {
+                return;
+            }
+            const activeSortHeader = $('#linksTableSortHeader .cell.selected').first();
+            if (activeSortHeader.data('sort-property') === 'transitPax') {
+                unsafeWindow.updateLinksTable('transitPax', activeSortHeader.data('sort-order') || 'descending');
+            }
+        });
     }
 
     var colorKeyMaps = {};
@@ -1601,6 +1791,8 @@ function launch(){
         if (!sortOrder) {
             sortOrder = $('#linksTableSortHeader .cell.selected').first().data('sort-order') || 'descending';
         }
+
+        safeLocalStorageSetJson(LINKS_TABLE_SORT_STORAGE_KEY, { sortProperty, sortOrder });
 
         loadedLinks = sortPreserveOrder(loadedLinks, sortProperty, sortOrder == "ascending")
         const columnWidths = _getDefaultLinksTableColumnWidths();
@@ -1673,7 +1865,7 @@ function launch(){
 
         const rows = [];
         $.each(loadedLinks, function(index, link) {
-            var row = $("<div class='table-row clickable' onclick='selectLinkFromTable($(this), " + link.id + ")'></div>")
+            var row = $("<div class='table-row clickable' data-link-id='" + link.id + "' onclick='selectLinkFromTable($(this), " + link.id + ")'></div>")
 
             var srcAirportFull = getAirportText(link.fromAirportCity, link.fromAirportCode);
             var destAirportFull = getAirportText(link.toAirportCity, link.toAirportCode);
@@ -1686,13 +1878,8 @@ function launch(){
             row.append("<div class='cell' align='right'>" + link.distance + "km</div>")
             row.append("<div class='cell' align='right'>" + link.totalCapacity + " (" + link.frequency + ")</div>")
             row.append("<div class='cell' align='right'>" + link.totalPassengers + "</div>")
-            const transitPax = Number.isFinite(link.transitPax) ? link.transitPax : 0;
-            const transitPaxPercent = link.totalPassengers > 0 ? ((transitPax / link.totalPassengers) * 100) : 0;
-            const homeTransitPax = Number.isFinite(link.homeTransitPax) ? link.homeTransitPax : 0;
-            const destinationTransitPax = Number.isFinite(link.destinationTransitPax) ? link.destinationTransitPax : 0;
-            const transitPaxText = `${commaSeparateNumber(transitPax)} (${transitPaxPercent.toFixed(1)}%)`;
-            const transitPaxTitle = `Transit pax ${commaSeparateNumber(transitPax)} (${transitPaxPercent.toFixed(1)}% of all pax) | H-T: ${commaSeparateNumber(homeTransitPax)} | D-T: ${commaSeparateNumber(destinationTransitPax)}`;
-            row.append("<div class='cell' align='right' title='" + transitPaxTitle + "'>" + transitPaxText + "</div>")
+            const transitDisplay = _formatTransitCellContent(link);
+            row.append("<div class='cell bac-transit-cell' align='right' title='" + transitDisplay.title + "'>" + transitDisplay.text + "</div>")
 
             const lfBreakdown = {
                 economy: link.passengers.economy / link.capacity.economy,
@@ -2311,7 +2498,206 @@ function isAircraftSizeEnabledForCapacity(capacity, selectedAircraftSizes) {
     return !!selectedAircraftSizes[bucket];
 }
 
-let initialAirplaneModelStatsLoading = true;
+const queuedAirplaneModelStatsIds = new Set();
+let pendingAirplaneModelStatsQueue = [];
+let airplaneModelStatsBatchRunning = false;
+let airplaneMarketPrefsInitialized = false;
+let suppressNextAirplaneMarketPrefsSave = false;
+
+function flushAirplaneModelStatsQueue() {
+    if (airplaneModelStatsBatchRunning || pendingAirplaneModelStatsQueue.length === 0) {
+        return;
+    }
+    if (typeof unsafeWindow.loadAirplaneModelStats !== 'function') {
+        return;
+    }
+
+    airplaneModelStatsBatchRunning = true;
+    const batch = pendingAirplaneModelStatsQueue;
+    pendingAirplaneModelStatsQueue = [];
+
+    runWithConcurrency(batch, MODEL_STATS_CONCURRENCY, async (plane) => {
+        try {
+            await unsafeWindow.loadAirplaneModelStats(plane, { totalOnly: true });
+            const cachedTotal = unsafeWindow.cachedTotalsById && unsafeWindow.cachedTotalsById[plane.id];
+            if (cachedTotal !== undefined) {
+                plane.in_use = cachedTotal;
+            }
+        } catch (e) {
+            // Leave plane.in_use as -1 on failure so it does not retry in an infinite loop
+        } finally {
+            queuedAirplaneModelStatsIds.delete(plane.id);
+        }
+    }).then(() => {
+        airplaneModelStatsBatchRunning = false;
+        if (pendingAirplaneModelStatsQueue.length > 0) {
+            flushAirplaneModelStatsQueue();
+        } else if (Array.isArray(loadedModelsOwnerInfo) && loadedModelsOwnerInfo.length > 0) {
+            unsafeWindow.updateAirplaneModelTable();
+        }
+    });
+}
+
+function queueAirplaneModelStatsLoad(plane) {
+    if (!plane || plane.id === undefined || plane.id === null) {
+        return false;
+    }
+    if (typeof unsafeWindow.loadAirplaneModelStats !== 'function') {
+        return false;
+    }
+    if (queuedAirplaneModelStatsIds.has(plane.id)) {
+        return true;
+    }
+    queuedAirplaneModelStatsIds.add(plane.id);
+    pendingAirplaneModelStatsQueue.push(plane);
+    return true;
+}
+
+function applyAirplaneMarketSortHeader(sortProperty, sortOrder) {
+    if (!sortProperty || (sortOrder !== 'ascending' && sortOrder !== 'descending')) {
+        return;
+    }
+    const $cells = $('#airplaneModelSortHeader .cell');
+    const $target = $cells.filter(function() {
+        return $(this).data('sort-property') === sortProperty;
+    }).first();
+    if ($target.length > 0) {
+        $cells.removeClass('selected');
+        $target.addClass('selected');
+        $target.data('sort-order', sortOrder);
+        $target.attr('data-sort-order', sortOrder);
+    }
+}
+
+function readAirplaneMarketPrefsFromDom(explicitSortProperty, explicitSortOrder) {
+    const selectedSortHeader = $('#airplaneModelSortHeader .cell.selected');
+    const sortProperty = explicitSortProperty || selectedSortHeader.data('sort-property') || 'price';
+    const sortOrder = explicitSortOrder || selectedSortHeader.data('sort-order') || 'ascending';
+    const sizes = getSelectedAircraftSizeFilters();
+    const ownedEl = document.getElementById('owned_only');
+    const oilAdjEl = document.getElementById('use_flight_total');
+
+    const prefs = {
+        flightRange: $('#flightRange').val(),
+        runway: $('#runway').val(),
+        min_capacity: $('#min_capacity').val(),
+        min_capacity_per_rotation: $('#min_capacity_per_rotation').val(),
+        min_circulation: $('#min_circulation').val(),
+        max_scheduled: $('#max_scheduled').val(),
+        assumed_economy_ticket_price: $('#assumed_economy_ticket_price').val(),
+        fuelPriceUserEdited: !!fuelPriceUserEdited,
+        sizes: sizes,
+        owned_only: ownedEl ? !!ownedEl.checked : false,
+        use_flight_total: oilAdjEl ? !!oilAdjEl.checked : false,
+        sortProperty: sortProperty,
+        sortOrder: sortOrder,
+    };
+
+    if (fuelPriceUserEdited) {
+        prefs.fuel_price = $('#fuel_price').val();
+    }
+
+    return prefs;
+}
+
+function saveAirplaneMarketPrefs(explicitSortProperty, explicitSortOrder) {
+    if (!airplaneMarketPrefsInitialized) {
+        return;
+    }
+    safeLocalStorageSetJson(
+        AIRPLANE_MARKET_PREFS_STORAGE_KEY,
+        readAirplaneMarketPrefsFromDom(explicitSortProperty, explicitSortOrder)
+    );
+}
+
+function restoreAirplaneMarketPrefs() {
+    const saved = safeLocalStorageGetJson(AIRPLANE_MARKET_PREFS_STORAGE_KEY, null);
+    if (saved && typeof saved === 'object') {
+        const textFieldIds = [
+            'flightRange',
+            'runway',
+            'min_capacity',
+            'min_capacity_per_rotation',
+            'min_circulation',
+            'max_scheduled',
+            'assumed_economy_ticket_price',
+        ];
+        for (const fieldId of textFieldIds) {
+            if (saved[fieldId] !== undefined && saved[fieldId] !== null && saved[fieldId] !== '') {
+                $(`#${fieldId}`).val(saved[fieldId]);
+            }
+        }
+
+        if (saved.fuelPriceUserEdited === true && saved.fuel_price !== undefined && saved.fuel_price !== null && saved.fuel_price !== '') {
+            fuelPriceUserEdited = true;
+            $('#fuel_price').val(saved.fuel_price);
+        }
+
+        if (saved.sizes && typeof saved.sizes === 'object') {
+            for (const bucket of ['light', 'regional', 'medium', 'large']) {
+                const checkbox = document.getElementById(`size_filter_${bucket}`);
+                if (checkbox && typeof saved.sizes[bucket] === 'boolean') {
+                    checkbox.checked = saved.sizes[bucket];
+                }
+            }
+        }
+
+        const ownedEl = document.getElementById('owned_only');
+        if (ownedEl && typeof saved.owned_only === 'boolean') {
+            ownedEl.checked = saved.owned_only;
+        }
+        const oilAdjEl = document.getElementById('use_flight_total');
+        if (oilAdjEl && typeof saved.use_flight_total === 'boolean') {
+            oilAdjEl.checked = saved.use_flight_total;
+        }
+
+        if (saved.sortProperty && (saved.sortOrder === 'ascending' || saved.sortOrder === 'descending')) {
+            applyAirplaneMarketSortHeader(saved.sortProperty, saved.sortOrder);
+        }
+    }
+    airplaneMarketPrefsInitialized = true;
+}
+
+function resetAirplaneMarketPrefs() {
+    safeLocalStorageRemove(AIRPLANE_MARKET_PREFS_STORAGE_KEY);
+    fuelPriceUserEdited = false;
+
+    $('#flightRange').val(DEFAULT_MIN_FLIGHT_RANGE_FILTER);
+    $('#runway').val(DEFAULT_RUNWAY_LENGTH_FILTER);
+    $('#min_capacity').val(DEFAULT_MIN_CAPACITY_FILTER);
+    $('#min_capacity_per_rotation').val(DEFAULT_MIN_CAPACITY_PER_ROTATION_FILTER);
+    $('#min_circulation').val(DEFAULT_MIN_PLANES_IN_CIRCULATION_FILTER);
+    $('#max_scheduled').val(DEFAULT_MAX_SCHEDULED_FILTER);
+    $('#assumed_economy_ticket_price').val(DEFAULT_ASSUMED_ECONOMY_TICKET_PRICE);
+
+    const airline = getActiveAirline();
+    const defaultFuel = (airline && Number.isFinite(airline.oilPrice))
+        ? formatFuelPriceLabel(airline.oilPrice)
+        : DEFAULT_FUEL_PRICE;
+    $('#fuel_price').val(defaultFuel);
+
+    for (const bucket of ['light', 'regional', 'medium', 'large']) {
+        const checkbox = document.getElementById(`size_filter_${bucket}`);
+        if (checkbox) {
+            checkbox.checked = true;
+        }
+    }
+    const ownedEl = document.getElementById('owned_only');
+    if (ownedEl) {
+        ownedEl.checked = false;
+    }
+    const oilAdjEl = document.getElementById('use_flight_total');
+    if (oilAdjEl) {
+        oilAdjEl.checked = false;
+    }
+
+    applyAirplaneMarketSortHeader('price', 'ascending');
+
+    if (Array.isArray(loadedModelsOwnerInfo) && loadedModelsOwnerInfo.length > 0) {
+        suppressNextAirplaneMarketPrefsSave = true;
+        unsafeWindow.updateAirplaneModelTable('price', 'ascending');
+    }
+}
 
 unsafeWindow.updateAirplaneModelTable = function(sortProperty, sortOrder) {
     let distance = parseInt($("#flightRange").val(), 10);
@@ -2352,22 +2738,18 @@ unsafeWindow.updateAirplaneModelTable = function(sortProperty, sortOrder) {
     const maintenanceQuality = getActiveAirlineMaintenanceQuality();
     const maintenanceFactor = getCachedMaintenanceFactorSync();
 
+    let queuedAnyModelStats = false;
     for (let plane of loadedModelsOwnerInfo) {
         plane.isOwned = ((plane.assignedAirplanes.length + plane.availableAirplanes.length + plane.constructingAirplanes.length) !== 0);
         plane.discountPercent = (plane.originalPrice) ? Math.round(100 - (plane.price / plane.originalPrice * 100)) : 0;
 
-        if (!plane.in_use) {
-            plane.in_use = -1;
-            loadAirplaneModelStats(plane, {totalOnly: true}).then(() => {
-                // This could probably be in a debounce but I'm cool with this for a final reload once stats are done.
-                if (!initialAirplaneModelStatsLoading) {
-                    return;
-                }
-                if (unsafeWindow.cachedTotalsById && Object.keys(unsafeWindow.cachedTotalsById).length === loadedModelsOwnerInfo.length) {
-                    initialAirplaneModelStatsLoading = false;
-                    updateAirplaneModelTable();
-                }
-            });
+        if (unsafeWindow.cachedTotalsById && unsafeWindow.cachedTotalsById[plane.id] !== undefined) {
+            plane.in_use = unsafeWindow.cachedTotalsById[plane.id];
+        } else if (plane.in_use === undefined || plane.in_use === null) {
+            if (queueAirplaneModelStatsLoad(plane)) {
+                plane.in_use = -1;
+                queuedAnyModelStats = true;
+            }
         }
 
         if (plane.range < distance || plane.runwayRequirement > runway) {
@@ -2398,7 +2780,7 @@ unsafeWindow.updateAirplaneModelTable = function(sortProperty, sortOrder) {
         const depreciationRate = computeWeeklyDepreciation(plane, planeUtilisation, 1.0);
         const maintenance = computeWeeklyMaintenance(plane, 1.0, maintenanceQuality, maintenanceFactor);
 
-        const airportFeesPerFlight = computeAirportFeesPerFlight(plane, null, null, activeAirline);
+        const airportFeesPerFlight = computeAirportFeesPerFlight(plane, null, null, currentAirline);
         const airportFeesWeekly = airportFeesPerFlight * activeFrequency;
         const crewCostWeekly = computeCrewCost(flightDuration, plane.capacity * activeFrequency);
         const inflightCostWeekly = computeInflightCost(flightDuration, plane.capacity * activeFrequency, 3); // 3-star baseline
@@ -2430,15 +2812,28 @@ unsafeWindow.updateAirplaneModelTable = function(sortProperty, sortOrder) {
             || (plane.range < distance)
             || (plane.runwayRequirement > runway)
             || (!isAircraftSizeEnabledForCapacity(plane.capacity, selectedAircraftSizes))
-            || (plane.in_use < min_circulation && !plane.isOwned)
+            || (min_circulation > 0 && plane.in_use < min_circulation && !plane.isOwned)
             || (owned_only && !plane.isOwned)
         ) === false;
     }
 
+    if (queuedAnyModelStats) {
+        flushAirplaneModelStatsQueue();
+    }
+
+    const hasExplicitSort = Boolean(sortProperty && sortOrder);
     if (!sortProperty && !sortOrder) {
         var selectedSortHeader = $('#airplaneModelSortHeader .cell.selected')
         sortProperty = selectedSortHeader.data('sort-property')
         sortOrder = selectedSortHeader.data('sort-order')
+    }
+
+    const headerSortProperty = sortProperty;
+    const headerSortOrder = sortOrder;
+    if (suppressNextAirplaneMarketPrefsSave) {
+        suppressNextAirplaneMarketPrefsSave = false;
+    } else if (hasExplicitSort) {
+        saveAirplaneMarketPrefs(headerSortProperty, headerSortOrder);
     }
 
     if (sortProperty === 'capacity') {
@@ -2557,7 +2952,10 @@ unsafeWindow.updateAirplaneModelTable = function(sortProperty, sortOrder) {
             discountTier = 3;
         }
         row.append("<div class='cell' align='right' style='"+ getStyleFromTier(discountTier) +"' >" + modelOwnerInfo.discountPercent + "</div>")
-        row.append("<div class='cell' style='"+ (modelOwnerInfo.in_use >= MIN_PLANES_TO_HIGHLIGHT ? "text-shadow: gold 0px 0px 3px;" : '') +"'  align='right'>" + modelOwnerInfo.in_use + "</div>")
+        let inUseText = (modelOwnerInfo.in_use === undefined || modelOwnerInfo.in_use === null || modelOwnerInfo.in_use < 0)
+            ? '…'
+            : modelOwnerInfo.in_use;
+        row.append("<div class='cell' style='"+ (modelOwnerInfo.in_use >= MIN_PLANES_TO_HIGHLIGHT ? "text-shadow: gold 0px 0px 3px;" : '') +"'  align='right'>" + inUseText + "</div>")
 
 
         if (selectedModelId == modelOwnerInfo.id) {
@@ -2679,6 +3077,19 @@ if (!document.getElementById("bac-market-filter-style")) {
             margin-left: auto;
             gap: 8px;
         }
+        #airplaneCanvas .bac-market-filter-header .bac-market-reset-btn {
+            padding: 1px 6px;
+            font-size: 11px;
+            line-height: 1.4;
+            cursor: pointer;
+            border: 1px solid rgba(255, 255, 255, 0.3);
+            border-radius: 3px;
+            background: rgba(255, 255, 255, 0.1);
+            color: inherit;
+        }
+        #airplaneCanvas .bac-market-filter-header .bac-market-reset-btn:hover {
+            background: rgba(255, 255, 255, 0.22);
+        }
         @media (max-width: 1450px) {
             #airplaneCanvas .bac-market-filter-header .bac-market-toggle-cell {
                 margin-left: 0;
@@ -2712,9 +3123,12 @@ $marketFilterHeader.append(`
         <div class="cell detailsSelection bac-market-filter-item bac-market-toggle-cell">
             <label for="owned_only">Owned <input type="checkbox" id="owned_only" /></label>
             <label for="use_flight_total" title="Re-price fuel from $70/bbl accounting base to the Fuel input ($/bbl)">Oil-Adj Fuel <input type="checkbox" id="use_flight_total" /></label>
+            <button type="button" id="bac_market_reset_filters" class="bac-market-reset-btn" title="Reset Airplane Market filters and sort to defaults">Reset</button>
         </div>
     </div>
 `);
+
+restoreAirplaneMarketPrefs();
 
 
 $("#airplaneCanvas .mainPanel").css({width: "72%"});
@@ -2744,10 +3158,18 @@ var newDataFilterElements = [
 
 $('#fuel_price').on('input change', function() {
     fuelPriceUserEdited = true;
+    saveAirplaneMarketPrefs();
+});
+
+$('#bac_market_reset_filters').on('click', function() {
+    resetAirplaneMarketPrefs();
 });
 
 for (var el of newDataFilterElements) {
-    $(el).change(function(){unsafeWindow.updateAirplaneModelTable()});
+    $(el).change(function() {
+        saveAirplaneMarketPrefs();
+        unsafeWindow.updateAirplaneModelTable();
+    });
 }
 
 //* Link Cost Preview
