@@ -1,14 +1,15 @@
 // ==UserScript==
 // @name         Instant negotiations
 // @namespace    http://tampermonkey.net/
-// @version      1.0.0
+// @version      1.0.1
 // @description  Route negotiations load immediately
 // @author       bohaska (Fly or die)
-// @match        https://*.airline-club.com/
+// @match        https://*.airline-club.com/*
 // @match        https://*.myfly.club/*
 // @icon         https://www.google.com/s2/favicons?domain=airline-club.com
 // @grant        none
 // ==/UserScript==
+/* global $, animateProgressBar, removeConfetti, showConfetti, startFirework, stopFirework */
 
 (function() {
     'use strict';

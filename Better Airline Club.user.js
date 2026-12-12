@@ -1,16 +1,27 @@
 // ==UserScript==
 // @name         [BETA] BAC with H/T/D/T
 // @namespace    http://tampermonkey.net/
-// @version      2.2.1
+// @version      2.3.0
 // @description  Enhances airline-club.com and v2.airline-club.com airline management game (protip: Sign into your 2 accounts with one on each domain to avoid extra logout/login). Install this script with automatic updates by first installing TamperMonkey/ViolentMonkey/GreaseMonkey and installing it as a userscript.
 // @author       Maintained by Fly or die (BAC by Aphix/Torus @ https://gist.github.com/aphix/fdeeefbc4bef1ec580d72639bbc05f2d) (original "Cost Per PAX" portion by Alrianne @ https://github.com/wolfnether/Airline_Club_Mod/) (SQ cost by Toast @ https://pastebin.com/9QrdnNKr) (Default price % and fuel calculation from bleu0/Pineapple Air) (With help from Gemini 2.0 and 2.5)
 // @match        https://*.airline-club.com/*
 // @icon         https://www.airline-club.com/favicon.ico
-// @downloadURL  https://raw.githubusercontent.com/peakxl/better-airline-club/main/Better%20Airline%20Club.user.js
-// @updateURL    https://raw.githubusercontent.com/peakxl/better-airline-club/main/Better%20Airline%20Club.user.js
+// @downloadURL  https://raw.githubusercontent.com/stevejobschen/better-airline-club/main/Better%20Airline%20Club.user.js
+// @updateURL    https://raw.githubusercontent.com/stevejobschen/better-airline-club/main/Better%20Airline%20Club.user.js
 // @grant        GM_info
 // @grant        unsafeWindow
 // ==/UserScript==
+/* global $, jQuery, GM_info, unsafeWindow,
+   activeAirline, airports, currentCycle, loadedLinks: writable, loadedModelsById,
+   loadedModelsOwnerInfo, plotUnit: writable, plotUnitEnum, selectedLink, selectedModelId, tempPath,
+   assignAirlineColors, checkDarkTheme, commaSeparateNumber, disableButton, enableButton,
+   getAirportSpan, getCountryFlagImg, getCountryRelationshipDescription, getGradeStarsImgs,
+   hideActiveDiv, loadAirplaneModels, loadAirportImage, plotPie, populateNavigation,
+   selectAirplaneModel, setActiveDiv, sortByProperty, sortPreserveOrder, toLinkClassValueString,
+   updateLoadedLinks, updateTopOperatorsTable,
+   _getPlotUnit, linkUpdateModelInfo, loadAirplaneModelStats, loadLink, plotLinkCharts,
+   plotLinkConsumption, researchUpdateModelInfo, updateAirplaneModelTable,
+   updateCustomLinkTableHeader, updateLinksTable, updateModelInfo */
 
 var MIN_PLANES_TO_HIGHLIGHT = 500; // Changes which planes get the gold shadow/highlight on plane purchase table (not affected by filters in table header)
 
@@ -26,6 +37,7 @@ var DEFAULT_MIN_CAPACITY_PER_ROTATION_FILTER = 0;
 var DEFAULT_ASSUMED_ECONOMY_TICKET_PRICE = 120;
 var DEFAULT_MAX_SCHEDULED_FILTER = 0;
 var DEFAULT_FUEL_PRICE = 60;
+var DEFAULT_MARKET_AIRPORT_SIZE = 7; // Assumed airport size on both ends when estimating generic Airplane Market fees
 
 var MAIN_PANEL_WIDTH = '62%'; // Percent of screen for all the main (left-side) tables with lists (flight/airplane/etc)
 var SIDE_PANEL_WIDTH = '38%'; // Percent of screen for all the right-side details (usually linked with whatever is selected in the main/left panel, e.g. flight details)
@@ -33,6 +45,498 @@ var SIDE_PANEL_WIDTH = '38%'; // Percent of screen for all the right-side detail
 // Plugin code starts here and goes to the end...
 // Feel free to ping me on the Airline Club Discord @bohaska if you have any suggestions.
 // Note from Fly or die: I've released v2 of this mod. Thanks continentalysky for the commission!
+
+// Game simulation constants verified against patsonluk/airline
+const DEFAULT_OIL_PRICE = 70; // OilPrice.DEFAULT_PRICE
+const MAX_FLIGHT_MINUTES = 4 * 24 * 60; // Airplane.MAX_FLIGHT_MINUTES (5760)
+const HIGH_INCOME_LEVEL = Math.log(50000 / 500) / Math.log(1.1); // Computation.getIncomeLevel(Country.HIGH_INCOME_THRESHOLD)
+const FUEL_UNIT_COST = 0.0043;
+const MAX_ASCEND_DISTANCE_1 = 180;
+const MAX_ASCEND_DISTANCE_2 = 250;
+const MAX_ASCEND_DISTANCE_3 = 1000;
+const ASCEND_FUEL_BURN_MULTIPLIER_1 = 32;
+const ASCEND_FUEL_BURN_MULTIPLIER_2 = 13;
+const ASCEND_FUEL_BURN_MULTIPLIER_3 = 2;
+const CREW_UNIT_COST = 12;
+const BASE_INFLIGHT_COST = 20;
+const BASE_MAINTENANCE_COST_PER_SEAT = 150; // Model.baseMaintenanceCost = capacity * 150
+
+const FLIGHT_TYPE_LABELS = Object.freeze({
+    SHORT_HAUL_DOMESTIC: 'Short-haul Domestic',
+    MEDIUM_HAUL_DOMESTIC: 'Medium-haul Domestic',
+    LONG_HAUL_DOMESTIC: 'Long-haul Domestic',
+    SHORT_HAUL_INTERNATIONAL: 'Short-haul International',
+    MEDIUM_HAUL_INTERNATIONAL: 'Medium-haul International',
+    LONG_HAUL_INTERNATIONAL: 'Long-haul International',
+    SHORT_HAUL_INTERCONTINENTAL: 'Short-haul Intercontinental',
+    MEDIUM_HAUL_INTERCONTINENTAL: 'Medium-haul Intercontinental',
+    LONG_HAUL_INTERCONTINENTAL: 'Long-haul Intercontinental',
+    ULTRA_LONG_HAUL_INTERCONTINENTAL: 'Ultra long-haul Intercontinental',
+});
+
+const FLIGHT_CATEGORY = Object.freeze({
+    DOMESTIC: 'DOMESTIC',
+    INTERNATIONAL: 'INTERNATIONAL',
+    INTERCONTINENTAL: 'INTERCONTINENTAL',
+});
+
+const LINK_CLASS_CONFIG = Object.freeze({
+    ECONOMY: { spaceMultiplier: 1, resourceMultiplier: 1, priceMultiplier: 1 },
+    BUSINESS: { spaceMultiplier: 2.5, resourceMultiplier: 2, priceMultiplier: 3 },
+    FIRST: { spaceMultiplier: 6, resourceMultiplier: 3, priceMultiplier: 9 },
+});
+
+const STANDARD_PRICE_BRACKETS = [
+    [200, 0.25],
+    [800, 0.125],
+    [1000, 0.1],
+    [Number.MAX_SAFE_INTEGER, 0.05],
+];
+const INTERNATIONAL_PRICE_MULTIPLIER = 1.05;
+const INTERCONTINENTAL_PRICE_MULTIPLIER = 1.1;
+
+const STAFF_SCHEME = (() => {
+    const basicLookup = {
+        SHORT_HAUL_DOMESTIC: 8,
+        MEDIUM_HAUL_DOMESTIC: 10,
+        LONG_HAUL_DOMESTIC: 12,
+        SHORT_HAUL_INTERNATIONAL: 10,
+        MEDIUM_HAUL_INTERNATIONAL: 15,
+        LONG_HAUL_INTERNATIONAL: 20,
+        SHORT_HAUL_INTERCONTINENTAL: 15,
+        MEDIUM_HAUL_INTERCONTINENTAL: 25,
+        LONG_HAUL_INTERCONTINENTAL: 30,
+        ULTRA_LONG_HAUL_INTERCONTINENTAL: 30,
+    };
+
+    const multiplyFactorLookup = {
+        SHORT_HAUL_DOMESTIC: 2,
+        MEDIUM_HAUL_DOMESTIC: 2,
+        LONG_HAUL_DOMESTIC: 2,
+        SHORT_HAUL_INTERNATIONAL: 2,
+        MEDIUM_HAUL_INTERNATIONAL: 2,
+        LONG_HAUL_INTERNATIONAL: 2,
+        SHORT_HAUL_INTERCONTINENTAL: 3,
+        MEDIUM_HAUL_INTERCONTINENTAL: 3,
+        LONG_HAUL_INTERCONTINENTAL: 4,
+        ULTRA_LONG_HAUL_INTERCONTINENTAL: 4,
+    };
+
+    const lookup = {};
+    for (const flightType of Object.keys(FLIGHT_TYPE_LABELS)) {
+        const multiplyFactor = multiplyFactorLookup[flightType];
+        lookup[flightType] = {
+            basic: basicLookup[flightType],
+            perFrequencyStaff: (2.0 / 5) * multiplyFactor,
+            per1000PaxStaff: 1 * multiplyFactor,
+        };
+    }
+    return lookup;
+})();
+
+function normalizeFlightTypeKey(flightType) {
+    if (!flightType) {
+        return null;
+    }
+    return String(flightType).trim().toUpperCase().replace(/-/g, '_').replace(/\s+/g, '_');
+}
+
+function getFlightCategory(flightType) {
+    const key = normalizeFlightTypeKey(flightType);
+    if (!key) {
+        return undefined;
+    }
+    if (key.includes('DOMESTIC')) {
+        return FLIGHT_CATEGORY.DOMESTIC;
+    }
+    if (key.includes('INTERCONTINENTAL')) {
+        return FLIGHT_CATEGORY.INTERCONTINENTAL;
+    }
+    if (key.includes('INTERNATIONAL')) {
+        return FLIGHT_CATEGORY.INTERNATIONAL;
+    }
+    return undefined;
+}
+
+function getFlightTypeKeyFromAirports(fromAirport, toAirport, distance) {
+    if (!fromAirport || !toAirport) {
+        return null;
+    }
+    if (fromAirport.countryCode === toAirport.countryCode) {
+        if (distance <= 1000) return 'SHORT_HAUL_DOMESTIC';
+        if (distance <= 3000) return 'MEDIUM_HAUL_DOMESTIC';
+        return 'LONG_HAUL_DOMESTIC';
+    }
+    if (fromAirport.zone === toAirport.zone) {
+        if (distance <= 2000) return 'SHORT_HAUL_INTERNATIONAL';
+        if (distance <= 4000) return 'MEDIUM_HAUL_INTERNATIONAL';
+        return 'LONG_HAUL_INTERNATIONAL';
+    }
+    if (distance <= 2000) return 'SHORT_HAUL_INTERCONTINENTAL';
+    if (distance <= 5000) return 'MEDIUM_HAUL_INTERCONTINENTAL';
+    if (distance <= 12000) return 'LONG_HAUL_INTERCONTINENTAL';
+    return 'ULTRA_LONG_HAUL_INTERCONTINENTAL';
+}
+
+function getActiveAirline() {
+    if (typeof unsafeWindow !== 'undefined' && unsafeWindow.activeAirline) {
+        return unsafeWindow.activeAirline;
+    }
+    return typeof activeAirline !== 'undefined' ? activeAirline : null;
+}
+
+function getCurrentCycle() {
+    if (typeof unsafeWindow !== 'undefined' && unsafeWindow.currentCycle !== undefined) {
+        return unsafeWindow.currentCycle;
+    }
+    return typeof currentCycle !== 'undefined' ? currentCycle : null;
+}
+
+function getAirlineBaseForAirport(airportId, airline = getActiveAirline()) {
+    if (!airline || !Array.isArray(airline.baseAirports)) {
+        return null;
+    }
+    return airline.baseAirports.find(base => base.airportId === airportId) || null;
+}
+
+function getAirlineBaseStaffModifier(fromAirportId, flightType, airline = getActiveAirline()) {
+    const fromAirportBase = getAirlineBaseForAirport(fromAirportId, airline);
+    if (!fromAirportBase || !Array.isArray(fromAirportBase.specializations) || fromAirportBase.specializations.length === 0) {
+        return 1.0;
+    }
+
+    const flightCategory = getFlightCategory(flightType);
+    const isDomestic = flightCategory === FLIGHT_CATEGORY.DOMESTIC;
+    const flightTypeModifiers = [];
+
+    for (const spec of fromAirportBase.specializations) {
+        if (spec.id === 'DOMESTIC_HUB') {
+            flightTypeModifiers.push(isDomestic ? 0.8 : 1.2);
+        } else if (spec.id === 'INTERNATIONAL_HUB') {
+            flightTypeModifiers.push(isDomestic ? 1.2 : 0.8);
+        } else if (spec.id === 'EFFICIENCY') {
+            flightTypeModifiers.push(0.95);
+        }
+    }
+
+    if (flightTypeModifiers.length === 0) {
+        return 1.0;
+    }
+
+    // AirlineBase.getStaffModifier combines FLIGHT_TYPE specializations additively around 1.0
+    return flightTypeModifiers.reduce((sum, mod) => sum + mod, 0) - (flightTypeModifiers.length - 1);
+}
+
+function calculateOfficeStaffBreakdown(fromAirportId, flightType, frequency, totalCapacity, airline = getActiveAirline()) {
+    const flightTypeKey = normalizeFlightTypeKey(flightType);
+    const airlineBaseModifier = getAirlineBaseStaffModifier(fromAirportId, flightTypeKey, airline);
+
+    if (!frequency || frequency <= 0) {
+        return {
+            basic: 0,
+            frequency: 0,
+            capacity: 0,
+            modifier: airlineBaseModifier,
+            total: 0,
+        };
+    }
+
+    const scheme = STAFF_SCHEME[flightTypeKey];
+    if (!scheme) {
+        console.error('Could not find staff scheme for flight type:', flightTypeKey);
+        return { basic: 0, frequency: 0, capacity: 0, modifier: 0, total: 0 };
+    }
+
+    const basicStaff = scheme.basic;
+    const frequencyStaff = scheme.perFrequencyStaff * frequency;
+    const capacityStaff = (scheme.per1000PaxStaff * totalCapacity) / 1000;
+    const total = Math.trunc((basicStaff + frequencyStaff + capacityStaff) * airlineBaseModifier);
+
+    return {
+        basic: basicStaff,
+        frequency: frequencyStaff,
+        capacity: capacityStaff,
+        modifier: airlineBaseModifier,
+        total: total,
+    };
+}
+
+function getBaseSlotFeeForSize(airportSize) {
+    switch (airportSize) {
+        case 1:
+        case 2:
+            return 50;
+        case 3:
+            return 80;
+        case 4:
+            return 150;
+        case 5:
+            return 250;
+        case 6:
+            return 350;
+        default:
+            return 500;
+    }
+}
+
+function getBaseSlotFeeDiscount(airportId, airline = getActiveAirline()) {
+    const base = getAirlineBaseForAirport(airportId, airline);
+    if (!base) {
+        return 1.0;
+    }
+    return base.headquarter ? 0.5 : 0.8;
+}
+
+function _getPlaneCategoryFor(plane) {
+    const type = plane && plane.airplaneType ? plane.airplaneType.toUpperCase() : '';
+    switch (type) {
+        case 'LIGHT':
+        case 'SMALL':
+            return 1;
+        case 'REGIONAL':
+            return 3;
+        case 'MEDIUM':
+            return 8;
+        case 'LARGE':
+            return 12;
+        case 'EXTRA LARGE':
+        case 'X_LARGE':
+            return 15;
+        case 'JUMBO':
+            return 18;
+        case 'SUPERSONIC':
+            return 12;
+    }
+    console.error(`BAC+CPP:Error:: Cannot get category for plane ${JSON.stringify(plane)}`);
+    return 1;
+}
+
+function calcFlightTime(plane, distance) {
+    const isSupersonic = plane.airplaneType && plane.airplaneType.toUpperCase() === 'SUPERSONIC';
+    const speed = isSupersonic ? Math.floor(plane.speed * 1.5) : plane.speed;
+    if (!speed || speed <= 0 || distance <= 0) {
+        return 0;
+    }
+
+    const speedLimits = [
+        [300, 350],
+        [400, 500],
+        [400, 700],
+    ];
+    let remainDistance = distance;
+    let duration = 0;
+
+    for (const [distanceBucket, maxSpeed] of speedLimits) {
+        if (remainDistance <= 0) {
+            break;
+        }
+        const effectiveSpeed = Math.min(maxSpeed, speed);
+        const segment = Math.min(distanceBucket, remainDistance);
+        duration += Math.floor((segment * 60) / effectiveSpeed);
+        remainDistance -= distanceBucket;
+    }
+
+    if (remainDistance > 0) {
+        duration += Math.floor((remainDistance * 60) / speed);
+    }
+    return duration;
+}
+
+function computeFuelCost(fuelBurn, distance, frequency, loadFactor = 1.0) {
+    if (!fuelBurn || !distance || distance <= 0 || !frequency || frequency <= 0) {
+        return 0;
+    }
+
+    let baseCost = 0;
+    if (distance <= MAX_ASCEND_DISTANCE_1 * 2) {
+        const ascendDistance = Math.floor(distance / 2);
+        const descendDistance = Math.floor(distance / 2);
+        baseCost = fuelBurn * ASCEND_FUEL_BURN_MULTIPLIER_1 * ascendDistance + fuelBurn * descendDistance;
+    } else if (distance <= MAX_ASCEND_DISTANCE_2 * 2) {
+        const ascendDistance1 = MAX_ASCEND_DISTANCE_1;
+        const ascendDistance2 = Math.floor(distance / 2) - ascendDistance1;
+        const cruiseDescendDistance = distance - ascendDistance1 - ascendDistance2;
+        baseCost =
+            fuelBurn * ASCEND_FUEL_BURN_MULTIPLIER_1 * ascendDistance1 +
+            fuelBurn * ASCEND_FUEL_BURN_MULTIPLIER_2 * ascendDistance2 +
+            fuelBurn * cruiseDescendDistance;
+    } else if (distance <= MAX_ASCEND_DISTANCE_3 * 2) {
+        const ascendDistance1 = MAX_ASCEND_DISTANCE_1;
+        const ascendDistance2 = MAX_ASCEND_DISTANCE_2;
+        const ascendDistance3 = Math.floor(distance / 2) - ascendDistance1 - ascendDistance2;
+        const cruiseDescendDistance = distance - ascendDistance1 - ascendDistance2 - ascendDistance3;
+        baseCost =
+            fuelBurn * ASCEND_FUEL_BURN_MULTIPLIER_1 * ascendDistance1 +
+            fuelBurn * ASCEND_FUEL_BURN_MULTIPLIER_2 * ascendDistance2 +
+            fuelBurn * ASCEND_FUEL_BURN_MULTIPLIER_3 * ascendDistance3 +
+            fuelBurn * cruiseDescendDistance;
+    } else {
+        const ascendDistance1 = MAX_ASCEND_DISTANCE_1;
+        const ascendDistance2 = MAX_ASCEND_DISTANCE_2;
+        const ascendDistance3 = MAX_ASCEND_DISTANCE_3;
+        const cruiseDescendDistance = distance - ascendDistance1 - ascendDistance2 - ascendDistance3;
+        baseCost =
+            fuelBurn * ASCEND_FUEL_BURN_MULTIPLIER_1 * ascendDistance1 +
+            fuelBurn * ASCEND_FUEL_BURN_MULTIPLIER_2 * ascendDistance2 +
+            fuelBurn * ASCEND_FUEL_BURN_MULTIPLIER_3 * ascendDistance3 +
+            fuelBurn * cruiseDescendDistance;
+    }
+
+    const totalFuelCost = baseCost * FUEL_UNIT_COST * frequency * (0.7 + 0.3 * loadFactor);
+    return Math.floor(totalFuelCost);
+}
+
+function computeEffectiveFuelCost(accountingFuelCost, oilPrice) {
+    if (!Number.isFinite(accountingFuelCost) || accountingFuelCost <= 0) {
+        return 0;
+    }
+    const effectivePrice = Number.isFinite(oilPrice) && oilPrice >= 0 ? oilPrice : DEFAULT_OIL_PRICE;
+    return accountingFuelCost * (effectivePrice / DEFAULT_OIL_PRICE);
+}
+
+function normalizeServiceLevelStar(serviceLevelOrRawQuality) {
+    const val = Number(serviceLevelOrRawQuality);
+    if (!Number.isFinite(val) || val <= 0) {
+        return 1;
+    }
+    // rawQuality is 0..100 (e.g., 20, 40, 60, 80, 100); #planLinkServiceLevel is 1..5 stars
+    return val > 5 ? Math.floor(val / 20) : Math.floor(val);
+}
+
+function getInflightDurationCostPerHour(serviceLevelOrRawQuality) {
+    const star = normalizeServiceLevelStar(serviceLevelOrRawQuality);
+    if (star <= 1) return 1;
+    if (star === 2) return 4;
+    if (star === 3) return 8;
+    if (star === 4) return 13;
+    return 20;
+}
+
+function computeInflightCost(durationMinutes, soldSeats, serviceLevelOrRawQuality) {
+    const durationCostPerHour = getInflightDurationCostPerHour(serviceLevelOrRawQuality);
+    const costPerPassenger = BASE_INFLIGHT_COST + durationCostPerHour * (durationMinutes / 60);
+    return Math.floor(costPerPassenger * soldSeats * 2);
+}
+
+function computeCrewCost(durationMinutes, capacityOrClasses) {
+    if (typeof capacityOrClasses === 'number') {
+        return Math.floor((capacityOrClasses * durationMinutes) / 60 * CREW_UNIT_COST);
+    }
+    const eco = Math.floor((LINK_CLASS_CONFIG.ECONOMY.resourceMultiplier * (capacityOrClasses.economy || 0) * durationMinutes) / 60 * CREW_UNIT_COST);
+    const biz = Math.floor((LINK_CLASS_CONFIG.BUSINESS.resourceMultiplier * (capacityOrClasses.business || 0) * durationMinutes) / 60 * CREW_UNIT_COST);
+    const first = Math.floor((LINK_CLASS_CONFIG.FIRST.resourceMultiplier * (capacityOrClasses.first || 0) * durationMinutes) / 60 * CREW_UNIT_COST);
+    return eco + biz + first;
+}
+
+function computeAirportFeesPerFlight(model, fromAirport, toAirport, airline = getActiveAirline()) {
+    const planeCategory = _getPlaneCategoryFor(model);
+
+    if (fromAirport && toAirport) {
+        const fromSlotFee = Math.floor(getBaseSlotFeeForSize(fromAirport.size) * planeCategory * getBaseSlotFeeDiscount(fromAirport.id, airline));
+        const toSlotFee = Math.floor(getBaseSlotFeeForSize(toAirport.size) * planeCategory * getBaseSlotFeeDiscount(toAirport.id, airline));
+        const fromLandingFee = model.capacity * Math.max(3, fromAirport.size);
+        const toLandingFee = model.capacity * Math.max(3, toAirport.size);
+        return fromSlotFee + toSlotFee + fromLandingFee + toLandingFee;
+    }
+
+    const defaultSize = DEFAULT_MARKET_AIRPORT_SIZE;
+    const perAirportSlot = getBaseSlotFeeForSize(defaultSize) * planeCategory;
+    const perAirportLanding = model.capacity * Math.max(3, defaultSize);
+    return (perAirportSlot + perAirportLanding) * 2;
+}
+
+function computeWeeklyDepreciation(model, planeUtilisation, assignmentWeight = 1.0) {
+    const basePrice = model.originalPrice || model.price;
+    const baseDecayRate = 100 / model.lifespan;
+    const decayRate = baseDecayRate / 3 + baseDecayRate * (2 / 3) * planeUtilisation;
+    const airplaneWeeklyDepreciation = Math.floor(basePrice * (decayRate / 100));
+    return Math.floor(airplaneWeeklyDepreciation * assignmentWeight);
+}
+
+function computeWeeklyMaintenance(model, assignmentWeight = 1.0, maintenanceQuality = 100, maintenanceFactor = 1.0) {
+    const baseMaintenanceCost = model.capacity * BASE_MAINTENANCE_COST_PER_SEAT;
+    const rawMaintenance = Math.floor(baseMaintenanceCost * assignmentWeight * (maintenanceQuality / 100));
+    return Math.floor(rawMaintenance * maintenanceFactor);
+}
+
+function computeStandardPriceJS(distance, flightTypeString, linkClassKey) {
+    let remainDistance = distance;
+    let price = 100.0;
+
+    const currentFlightTypeKey = normalizeFlightTypeKey(flightTypeString);
+    if (!currentFlightTypeKey || !FLIGHT_TYPE_LABELS[currentFlightTypeKey]) {
+        console.error(`computeStandardPriceJS: Unknown flightTypeString: ${flightTypeString}. This might lead to incorrect price calculation.`);
+    }
+
+    for (const [bracketDistance, rate] of STANDARD_PRICE_BRACKETS) {
+        if (remainDistance <= 0) {
+            break;
+        }
+        if (bracketDistance >= remainDistance) {
+            price += remainDistance * rate;
+        } else {
+            price += bracketDistance * rate;
+        }
+        remainDistance -= bracketDistance;
+    }
+
+    let priceAfterFlightType = price;
+    switch (currentFlightTypeKey) {
+        case 'SHORT_HAUL_INTERNATIONAL':
+        case 'MEDIUM_HAUL_INTERNATIONAL':
+        case 'LONG_HAUL_INTERNATIONAL':
+            priceAfterFlightType = price * INTERNATIONAL_PRICE_MULTIPLIER;
+            break;
+        case 'SHORT_HAUL_INTERCONTINENTAL':
+        case 'MEDIUM_HAUL_INTERCONTINENTAL':
+        case 'LONG_HAUL_INTERCONTINENTAL':
+        case 'ULTRA_LONG_HAUL_INTERCONTINENTAL':
+            priceAfterFlightType = price * INTERCONTINENTAL_PRICE_MULTIPLIER;
+            break;
+        default:
+            break;
+    }
+
+    const linkClassObj = LINK_CLASS_CONFIG[linkClassKey];
+    let intermediatePrice;
+    if (linkClassObj && typeof linkClassObj.priceMultiplier === 'number') {
+        intermediatePrice = Math.floor(priceAfterFlightType * linkClassObj.priceMultiplier);
+    } else {
+        console.error(`computeStandardPriceJS: Invalid linkClassKey '${linkClassKey}' or missing priceMultiplier.`);
+        intermediatePrice = Math.floor(priceAfterFlightType);
+    }
+
+    return Math.floor(intermediatePrice * 1.5);
+}
+
+function getLoyalistIncomeMultiplier(airport) {
+    if (!airport || !Number.isFinite(airport.incomeLevel)) {
+        return 1.0;
+    }
+    if (airport.incomeLevel < HIGH_INCOME_LEVEL) {
+        return 1 + (2 * (HIGH_INCOME_LEVEL - airport.incomeLevel)) / HIGH_INCOME_LEVEL;
+    }
+    return 1.0;
+}
+
+function getActiveAirlineTargetSq() {
+    const airline = getActiveAirline();
+    if (!airline) {
+        return 0;
+    }
+    if (Number.isFinite(airline.targetServiceQuality)) {
+        return airline.targetServiceQuality;
+    }
+    return Number.isFinite(airline.serviceQuality) ? airline.serviceQuality : 0;
+}
+
+function getActiveAirlineMaintenanceQuality() {
+    const airline = getActiveAirline();
+    if (airline && Number.isFinite(airline.maintenanceQuality)) {
+        return airline.maintenanceQuality;
+    }
+    return 100;
+}
 
 function reportAjaxError(jqXHR, textStatus, errorThrown) {
     console.error(JSON.stringify(jqXHR));
@@ -55,6 +559,65 @@ function _request(url, method = 'GET', data = undefined) {
             }
         })
     })
+}
+
+var cachedMaintenanceFactorState = { airlineId: null, cycle: null, factor: null, promise: null };
+
+function invalidateAirlineCaches() {
+    cachedFundingProjectionState = { airlineId: null, targetSq: null, cycle: null, value: null };
+    cachedMaintenanceFactorState = { airlineId: null, cycle: null, factor: null, promise: null };
+}
+
+function getCachedMaintenanceFactorSync() {
+    const airline = getActiveAirline();
+    if (!airline) {
+        return 1.0;
+    }
+    if (cachedMaintenanceFactorState.airlineId === airline.id && Number.isFinite(cachedMaintenanceFactorState.factor)) {
+        return cachedMaintenanceFactorState.factor;
+    }
+    return 1.0;
+}
+
+async function getMaintenanceFactor(airlineId) {
+    if (!airlineId) {
+        return 1.0;
+    }
+    const cycleKey = getCurrentCycle();
+    if (
+        cachedMaintenanceFactorState.airlineId === airlineId &&
+        cachedMaintenanceFactorState.cycle === cycleKey &&
+        Number.isFinite(cachedMaintenanceFactorState.factor)
+    ) {
+        return cachedMaintenanceFactorState.factor;
+    }
+    if (
+        cachedMaintenanceFactorState.airlineId === airlineId &&
+        cachedMaintenanceFactorState.cycle === cycleKey &&
+        cachedMaintenanceFactorState.promise
+    ) {
+        return cachedMaintenanceFactorState.promise;
+    }
+
+    const requestPromise = _request(`airlines/${airlineId}/maintenance-factor`)
+        .then(result => {
+            const factor = result && Number.isFinite(result.factor) ? result.factor : 1.0;
+            cachedMaintenanceFactorState = { airlineId, cycle: cycleKey, factor, promise: null };
+            return factor;
+        })
+        .catch(error => {
+            console.error('Failed to get airline maintenance factor. Defaulting to 1.0.', error);
+            cachedMaintenanceFactorState = { airlineId, cycle: cycleKey, factor: 1.0, promise: null };
+            return 1.0;
+        });
+
+    cachedMaintenanceFactorState = {
+        airlineId,
+        cycle: cycleKey,
+        factor: cachedMaintenanceFactorState.airlineId === airlineId ? cachedMaintenanceFactorState.factor : null,
+        promise: requestPromise,
+    };
+    return requestPromise;
 }
 
 function getFactorPercent(consumption, subType) {
@@ -95,11 +658,12 @@ function _populateDerivedFieldsOnLink(link, fundingProjection) {
     }
     link.model = assignedModel //so this can be sorted
 
-    // SQ Cost Calculation and Profit Adjustment
-    if (fundingProjection && activeAirline && activeAirline.serviceQuality > 0) {
+    // SQ Cost Calculation and Profit Adjustment (uses targetServiceQuality per AirlineSimulation.scala)
+    const targetSq = getActiveAirlineTargetSq();
+    if (fundingProjection && targetSq > 0) {
         const capacityForSq = (link.capacityHistory.total > 0) ? link.capacityHistory : link.capacity;
         const tempLinkForSq = { capacity: capacityForSq, distance: link.distance };
-        link.sqCost = calculateSqCost(tempLinkForSq, fundingProjection, activeAirline.serviceQuality);
+        link.sqCost = calculateSqCost(tempLinkForSq, fundingProjection, targetSq);
         link.profit -= link.sqCost;
     } else {
         link.sqCost = 0;
@@ -117,9 +681,11 @@ function _populateDerivedFieldsOnLink(link, fundingProjection) {
         ? 0
     :link.profit / link.totalPassengers;
 
-    link.profitPerFlight = link.profit / link.frequency;
-    link.profitPerHour = link.profit / link.duration;
-    link.profitPerStaff = link.profit / link.staffInfo.staffBreakdown.total;
+    link.profitPerFlight = link.frequency > 0 ? link.profit / link.frequency : 0;
+    link.profitPerHour = link.duration > 0 ? link.profit / link.duration : 0;
+    link.profitPerStaff = link.staffInfo && link.staffInfo.staffBreakdown.total > 0
+        ? link.profit / link.staffInfo.staffBreakdown.total
+        : 0;
 }
 
 function _getDefaultOriginBreakdown() {
@@ -271,61 +837,77 @@ function getTierFromPercent(val, min = 0, max = 100) {
     return 5;
 }
 
-var cachedFundingProjection = null;
+var cachedFundingProjectionState = { airlineId: null, targetSq: null, cycle: null, value: null };
 
 /**
  * Fetches the airline's total SQ cost projection.
- * Caches the result to avoid repeated API calls.
+ * Caches the result per airline, target SQ, and cycle to avoid stale values or repeated API calls.
  * @param {number} airlineId The ID of the active airline.
  * @returns {Promise<number>} The funding projection amount.
  */
 async function getFundingProjection(airlineId) {
-    if (cachedFundingProjection === null) {
-        try {
-            const result = await _request(`airlines/${airlineId}/service-funding-projection`);
-            cachedFundingProjection = result.fundingProjection;
-        } catch (e) {
-            console.error("Failed to get airline SQ quality. SQ Cost will be 0.", e);
-            cachedFundingProjection = 0; // Set to 0 on failure to prevent re-fetching
-        }
+    const targetSq = getActiveAirlineTargetSq();
+    const cycleKey = getCurrentCycle();
+
+    if (
+        cachedFundingProjectionState.airlineId === airlineId &&
+        cachedFundingProjectionState.targetSq === targetSq &&
+        cachedFundingProjectionState.cycle === cycleKey &&
+        cachedFundingProjectionState.value !== null
+    ) {
+        return cachedFundingProjectionState.value;
     }
-    return cachedFundingProjection;
+
+    try {
+        const result = await _request(`airlines/${airlineId}/service-funding-projection`);
+        cachedFundingProjectionState = {
+            airlineId,
+            targetSq,
+            cycle: cycleKey,
+            value: result.fundingProjection,
+        };
+    } catch (e) {
+        console.error("Failed to get airline SQ quality. SQ Cost will be 0.", e);
+        cachedFundingProjectionState = {
+            airlineId,
+            targetSq,
+            cycle: cycleKey,
+            value: 0,
+        };
+    }
+    return cachedFundingProjectionState.value;
 }
 
 /**
- * Calculates the Service Quality (SQ) cost for a specific link.
- * The formula is derived from the provided SQ Cost Calculator script.
+ * Calculates the marginal Service Quality (SQ) cost for a specific link.
+ * Matches AirlineSimulation.getServiceFunding in patsonluk/airline:
+ *   Math.pow(targetQuality / 40, 2.5) * (passengerMileCapacity / 4000) * 30
  * @param {object} link The link object, must contain capacity and distance properties.
  * @param {number} fundingProjection The total projected funding for the airline.
- * @param {number} baseSq The base service quality level set by the airline (0-100).
+ * @param {number} targetSq The target service quality level set by the airline (0-100).
  * @returns {number} The calculated SQ cost for the link.
  */
-function calculateSqCost(link, fundingProjection, baseSq) {
-    if (!fundingProjection || !baseSq || !link.capacity || link.capacity.total === 0 || !link.distance) {
+function calculateSqCost(link, fundingProjection, targetSq) {
+    if (!fundingProjection || !targetSq || !link.capacity || !link.distance) {
         return 0;
     }
 
-    const ecoEquivalentTotalCapacity = Math.floor(link.capacity.economy + (link.capacity.business * 2.5) + (link.capacity.first * 6));
-    if (ecoEquivalentTotalCapacity === 0) {
+    const ecoEquivalentTotalCapacity = Math.floor(
+        (link.capacity.economy || 0) +
+        ((link.capacity.business || 0) * LINK_CLASS_CONFIG.BUSINESS.spaceMultiplier) +
+        ((link.capacity.first || 0) * LINK_CLASS_CONFIG.FIRST.spaceMultiplier)
+    );
+    if (ecoEquivalentTotalCapacity <= 0) {
         return 0;
     }
 
     const linkPassengerMileFreq = ecoEquivalentTotalCapacity * link.distance;
-    const qualityComponent = Math.pow(baseSq / 40, 2.5);
-
-    if (qualityComponent === 0) {
-         return 0;
+    const qualityComponent = Math.pow(targetSq / 40, 2.5);
+    if (qualityComponent <= 0) {
+        return 0;
     }
 
-    const totalPaxCapacityFreqMileCost = (fundingProjection * 4000) / (qualityComponent * 30);
-    if (totalPaxCapacityFreqMileCost === 0) {
-        return 0; // Avoid division by zero
-    }
-
-    const sqCostProportion = linkPassengerMileFreq / totalPaxCapacityFreqMileCost;
-    const finalCost = Math.round(fundingProjection * sqCostProportion);
-
-    return finalCost;
+    return Math.round(qualityComponent * (linkPassengerMileFreq / 4000) * 30);
 }
 
 
@@ -334,7 +916,7 @@ async function loadCompetitionForLink(airlineId, link) {
 
     $("#linkCompetitons .data-row").remove()
     $.each(linkConsumptions, function(index, linkConsumption) {
-        var row = $("<div class='table-row data-row'><div style='display: table-cell;'>" + linkConsumption.airlineName
+        var row = $("<div class='table-row data-row clickable' onclick='showRivalsCanvas(" + linkConsumption.airlineId + ")' data-link='rival'><div style='display: table-cell;'>" + linkConsumption.airlineName
                 + "</div><div style='display: table-cell;'>" + toLinkClassValueString(linkConsumption.price, "$")
                 + "</div><div style='display: table-cell; text-align: right;'>" + toLinkClassValueString(linkConsumption.capacity)
                 + "</div><div style='display: table-cell; text-align: right;'>" + linkConsumption.quality
@@ -347,6 +929,10 @@ async function loadCompetitionForLink(airlineId, link) {
         }
 
     })
+
+    if (typeof populateNavigation === 'function') {
+        populateNavigation($('#linkCompetitons'));
+    }
 
     if ($("#linkCompetitons .data-row").length == 0) {
         $("#linkCompetitons").append("<div class='table-row data-row'><div style='display: table-cell;'>-</div><div style='display: table-cell;'>-</div><div style='display: table-cell;'>-</div><div style='display: table-cell;'>-</div><div style='display: table-cell;'>-</div></div>")
@@ -408,6 +994,7 @@ async function loadHistoryForLink(airlineId, linkId, cycleCount, link) {
 
         disableButton($("#linkDetails .button.viewLinkHistory"), "Passenger Map is not yet available for this route - please wait for the simulation (time estimation on top left of the screen).")
         disableButton($("#linkDetails .button.viewLinkComposition"), "Passenger Survey is not yet available for this route - please wait for the simulation (time estimation on top left of the screen).")
+        disableButton($("#linkDetails .button.viewLinkEvent"), "Event history is not yet available for this route - please wait for the simulation (time estimation on top left of the screen).")
 
         plotHistory(linkHistory);
         return;
@@ -445,15 +1032,15 @@ async function loadHistoryForLink(airlineId, linkId, cycleCount, link) {
 
     var latestLinkData = linkHistory[0]
 
-    // SQ Cost calculation and display
-
+    // SQ Cost calculation and display (uses targetServiceQuality per AirlineSimulation.scala)
     let sqCost = 0;
-    let averageSqCost = 0
-    if (fundingProjection && activeAirline && activeAirline.serviceQuality > 0) {
+    let averageSqCost = 0;
+    const targetSq = getActiveAirlineTargetSq();
+    if (fundingProjection && targetSq > 0) {
         const tempLinkForSq = { capacity: latestLinkData.capacity, distance: link.distance };
-        sqCost = calculateSqCost(tempLinkForSq, fundingProjection, activeAirline.serviceQuality);
+        sqCost = calculateSqCost(tempLinkForSq, fundingProjection, targetSq);
         const averageTempLinkForSq = { capacity: averageCapacity, distance: link.distance };
-        averageSqCost = calculateSqCost(averageTempLinkForSq, fundingProjection, activeAirline.serviceQuality);
+        averageSqCost = calculateSqCost(averageTempLinkForSq, fundingProjection, targetSq);
     }
 
     if (!$("#linkSqCost").length) {
@@ -472,14 +1059,13 @@ async function loadHistoryForLink(airlineId, linkId, cycleCount, link) {
 
     if (latestLinkData.totalLoadFactor !== 100) {
         let originalLink = link;
-        //console.dir(originalLink);
-        $("#doAutomaticPriceUpdate").click(() => {
+        $("#doAutomaticPriceUpdate").off("click.bac").on("click.bac", () => {
             _doAutomaticPriceUpdateFor(originalLink);
         });
 
         $("#doAutomaticPriceUpdate").show();
     } else {
-        $("#doAutomaticPriceUpdate").hide();
+        $("#doAutomaticPriceUpdate").off("click.bac").hide();
     }
 
     $("#linkLoadFactor").text(toLinkClassValueString(getLoadFactorsFor(latestLinkData), "", "%"))
@@ -520,6 +1106,7 @@ async function loadHistoryForLink(airlineId, linkId, cycleCount, link) {
     }
     enableButton($("#linkDetails .button.viewLinkHistory"))
     enableButton($("#linkDetails .button.viewLinkComposition"))
+    enableButton($("#linkDetails .button.viewLinkEvent"))
 
     plotHistory(linkHistory);
 
@@ -548,7 +1135,7 @@ async function loadLinkSurvey(airlineId, link) {
         <h5>Type (B/S/L):
         <div class="tooltip">
 <img src="/assets/images/icons/information.png">
-<span class="tooltiptext below" style="white-space: nowrap;">B: Budget (and Simple) pax (Cares about price)<br>S: Swift pax (Cares about frequency)<br>L: Compehensive + Brand Aware + Elite pax (Cares about quality & loyalty)<br>L pax are 3x better at generating loyalists compared to B and S pax<br>Check the survey button for more info on pax types
+<span class="tooltiptext below" style="white-space: nowrap;">B: Budget &amp; Carefree pax (Cares about price)<br>S: Swift pax (Cares about frequency &amp; speed)<br>L: Comprehensive + Brand Conscious + Elite pax (Cares about quality &amp; loyalty)<br>L pax convert loyalists at 100% rate vs 30% for B and S pax<br>Check the survey button for more info on pax types
 <br></span>
 </div>
         </h5>
@@ -563,7 +1150,7 @@ async function loadLinkSurvey(airlineId, link) {
         </h5>
         <div class="tooltip">
 <img src="/assets/images/icons/information.png">
-<span class="tooltiptext below" style="white-space: nowrap;">The approximate amount of new loyalists your airline gains from this route<br>Assumes all pax on your route don't take transits, conversion rate is reduced for transit pax<br>Budget and Swift pax can only convert loyalists at 30% of regular rate
+<span class="tooltiptext below" style="white-space: nowrap;">Estimated new loyalists your airline gains from this route<br>Includes airport low-income conversion boost (up to 3x) weighted by H/D pax<br>Assumes direct flights; conversion rate is reduced for transit pax<br>Budget, Carefree, and Swift pax convert loyalists at 30% of regular rate
 <br></span>
 </div>
         </div>
@@ -579,52 +1166,58 @@ async function loadLinkSurvey(airlineId, link) {
     var destinationAirportPax = originBreakdown.destinationAirportPax;
     var homeTransitPax = originBreakdown.homeTransitPax;
     var destinationTransitPax = originBreakdown.destinationTransitPax;
+
+    // Match preferenceSatisfaction by title rather than array index (unordered server maps)
+    const satisfactionByTitle = {};
+    if (Array.isArray(survey.preferenceSatisfaction)) {
+        for (const entry of survey.preferenceSatisfaction) {
+            if (entry && entry.title) {
+                satisfactionByTitle[entry.title] = entry.satisfaction;
+            }
+        }
+    }
+
+    // Weight airport low-income loyalist multiplier (AirportSimulation.scala:222-225) across H & D pax
+    let incomeMultiplier = 1.0;
+    if (typeof airports !== 'undefined' && Array.isArray(airports)) {
+        const fromAp = airports.find(a => a.id == link.fromAirportId);
+        const toAp = airports.find(a => a.id == link.toAirportId);
+        const fromMult = getLoyalistIncomeMultiplier(fromAp);
+        const toMult = getLoyalistIncomeMultiplier(toAp);
+        const directPaxTotal = Math.max(0, homeAirportPax) + Math.max(0, destinationAirportPax);
+        if (directPaxTotal > 0) {
+            incomeMultiplier = (Math.max(0, homeAirportPax) * fromMult + Math.max(0, destinationAirportPax) * toMult) / directPaxTotal;
+        } else if (fromAp && toAp) {
+            incomeMultiplier = (fromMult + toMult) / 2;
+        }
+    }
+
     var cheapPax = 0;
     var swiftPax = 0;
     var loyalistPax = 0;
-    var comprehensivePax = 0;
-    var brandConsciousPax = 0;
-    var elitePax = 0;
-    var simplePax = 0;
-    var budgetPax = 0;
     var cheapNewLoyalists = 0;
     var swiftNewLoyalists = 0;
     var loyalNewLoyalists = 0;
-    for (i = 0; i < survey.preferenceType.length; i++) {
-        if (survey.preferenceType[i].title === "Budget") {
-            budgetPax += survey.preferenceType[i].passengerCount;
-            cheapPax += survey.preferenceType[i].passengerCount;
-            cheapNewLoyalists += parseInt(survey.preferenceType[i].passengerCount * 0.3 * Math.max((survey.preferenceSatisfaction[i].satisfaction - 0.6) * 2.5, 0));
-        } else {
-            if (survey.preferenceType[i].title === "Swift") {
-                swiftPax += survey.preferenceType[i].passengerCount;
-                swiftNewLoyalists += parseInt(survey.preferenceType[i].passengerCount * 0.3 * Math.max((survey.preferenceSatisfaction[i].satisfaction - 0.6) * 2.5, 0));
-            } else {
-                if (survey.preferenceType[i].title === "Comprehensive") {
-                    comprehensivePax += survey.preferenceType[i].passengerCount;
-                    loyalistPax += survey.preferenceType[i].passengerCount;
-                    loyalNewLoyalists += parseInt(survey.preferenceType[i].passengerCount * Math.max((survey.preferenceSatisfaction[i].satisfaction - 0.6) * 2.5, 0));
 
-                } else {
-                    if (survey.preferenceType[i].title === "Brand Conscious") {
-                        brandConsciousPax += survey.preferenceType[i].passengerCount;
-                        loyalistPax += survey.preferenceType[i].passengerCount;
-                        loyalNewLoyalists += parseInt(survey.preferenceType[i].passengerCount * Math.max((survey.preferenceSatisfaction[i].satisfaction - 0.6) * 2.5, 0));
-                    } else {
-                        if (survey.preferenceType[i].title === "Elite") {
-                            elitePax += survey.preferenceType[i].passengerCount;
-                            loyalistPax += survey.preferenceType[i].passengerCount;
-                            loyalNewLoyalists += parseInt(survey.preferenceType[i].passengerCount * Math.max((survey.preferenceSatisfaction[i].satisfaction - 0.6) * 2.5, 0));
-                        } else {
-                            if (survey.preferenceType[i].title === "Simple") {
-                                simplePax += survey.preferenceType[i].passengerCount;
-                                cheapPax += survey.preferenceType[i].passengerCount;
-                                cheapNewLoyalists += parseInt(survey.preferenceType[i].passengerCount * 0.3 * Math.max((survey.preferenceSatisfaction[i].satisfaction - 0.6) * 2.5, 0));
-                            }
-                        }
-                    }
-                }
-            }
+    const preferenceTypes = Array.isArray(survey.preferenceType) ? survey.preferenceType : [];
+    for (let i = 0; i < preferenceTypes.length; i++) {
+        const pref = preferenceTypes[i];
+        if (!pref) continue;
+        const count = pref.passengerCount || 0;
+        const satisfaction = Number.isFinite(satisfactionByTitle[pref.title])
+            ? satisfactionByTitle[pref.title]
+            : (survey.preferenceSatisfaction && survey.preferenceSatisfaction[i] ? survey.preferenceSatisfaction[i].satisfaction : 0);
+        const satFactor = Math.max((satisfaction - 0.6) * 2.5, 0) * incomeMultiplier;
+
+        if (pref.title === "Budget" || pref.title === "Carefree" || pref.title === "Simple") {
+            cheapPax += count;
+            cheapNewLoyalists += Math.floor(count * 0.3 * satFactor);
+        } else if (pref.title === "Swift") {
+            swiftPax += count;
+            swiftNewLoyalists += Math.floor(count * 0.3 * satFactor);
+        } else if (pref.title === "Comprehensive" || pref.title === "Brand Conscious" || pref.title === "Elite") {
+            loyalistPax += count;
+            loyalNewLoyalists += Math.floor(count * satFactor);
         }
     }
     $("#paxOrigin").text(`${homeAirportPax}/${homeTransitPax}/${destinationAirportPax}/${destinationTransitPax}`);
@@ -750,10 +1343,20 @@ const _cancelPlanLink = unsafeWindow.cancelPlanLink;
 unsafeWindow.cancelPlanLink = function cancelPlanLink() {
     _cancelPlanLink(); // Call original function first
     if (!tempPath) { // Logic from Script 2: if we are cancelling an *edit* (not a new link)
-        if (document.querySelector("#viewLinkModelSelect").selectedOptions.length > 0) {
-            document.querySelector("#viewLinkModelSelect").selectedOptions[0].selected = false
+        const viewSelect = document.querySelector("#viewLinkModelSelect");
+        const planSelect = document.querySelector("#planLinkModelSelect");
+        if (viewSelect && viewSelect.selectedOptions.length > 0) {
+            viewSelect.selectedOptions[0].selected = false;
         }
-        $(document.querySelector("#viewLinkModelSelect").options).filter(function(i, option) {return option.value == document.querySelector("#planLinkModelSelect").selectedOptions[0].value})[0].selected = true;
+        if (viewSelect && planSelect && planSelect.selectedOptions.length > 0) {
+            const targetValue = planSelect.selectedOptions[0].value;
+            const matchingOption = $(viewSelect.options).filter(function(i, option) {
+                return option.value == targetValue;
+            })[0];
+            if (matchingOption) {
+                matchingOption.selected = true;
+            }
+        }
         $("#viewLinkModelSelect").show()
         setActiveDiv($('#linkDetails'))
     }
@@ -779,95 +1382,20 @@ function commaSeparateNumberForLinks(val) {
     return isNegative ? '(' + valWithSuffix + ')' : valWithSuffix;
 }
 
-var _pluralize = (val, str) => `${val} ${str}${val === 1 ? '' : 's'}`
-var _twoDigit = (val) => padBefore(val, "0", 2)
-
-var totalmillisecPerWeek = 7 * 24 * 60 * 60 * 1000
-var refreshInterval = 1500 //every 5 second
-var incrementPerInterval = totalmillisecPerWeek / (40 * 60 * 1000) * refreshInterval //by default 40 minutes per week (was 15)
-var durationTillNextTick
-var hasTickEstimation = false
-var refreshIntervalTimer
-var days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-
-var _updateIntervalTimeout;
-
-
-function _refreshTicks() {
-    currentTime += incrementPerInterval
-    if (hasTickEstimation) {
-        durationTillNextTick -= refreshInterval
-    }
-    var date = new Date(currentTime)
-    //$(".currentTime").text("(" + days[date.getDay()] + ") " + padBefore(date.getMonth() + 1, "0", 2) + '/' + padBefore(date.getDate(), "0", 2) +  " " + padBefore(date.getHours(), "0", 2) + ":" +padBefore(date.getMinutes(), "0", 2))
-
-    var _updateTimeTextIfNeeded = () => null;
-    if (hasTickEstimation) {
-        var minutesLeft = Math.round(durationTillNextTick / 1000 / 60);
-        let unit = minutesLeft <= 0 ? 'second' : 'minute';
-        let count = unit === 'minute' ? minutesLeft : Math.round(minutesLeft / 60);
-        _updateTimeTextIfNeeded = () => $(".nextTickEstimation").text(_pluralize(count, unit));
-    }
-
-    requestAnimationFrame(() => {
-        $(".currentTime").text(`(${days[date.getDay()]}) ${_twoDigit(date.getMonth() + 1)}/${_twoDigit(date.getDate())} ${_twoDigit(date.getHours())}:${_twoDigit(date.getMinutes())}`)
-        _updateTimeTextIfNeeded();
-    });
-
-    _updateIntervalTimeout = setTimeout(() => _refreshTicks(), refreshInterval);
-}
-
-var _updateTime = unsafeWindow.updateTime = function updateTime(cycle, fraction, cycleDurationEstimation) {
-    console.log('internal updateTime');
-    console.dir({cycle, fraction, cycleDurationEstimation});
-
-    $(".currentTime").attr("title", "Current Cycle: " + cycle)
-    currrentCycle = currrentCycle = cycle
-    currentTime = (cycle + fraction) * totalmillisecPerWeek
-    if (_updateIntervalTimeout) {
-        //cancel old timer
-        clearTimeout(_updateIntervalTimeout)
-    }
-
-    if (cycleDurationEstimation > 0) { //update incrementPerInterval
-        incrementPerInterval = totalmillisecPerWeek / cycleDurationEstimation * refreshInterval
-        durationTillNextTick = cycleDurationEstimation * (1 - fraction)
-        hasTickEstimation = true
-    }
-
-    _refreshTicks();
-}
-
-unsafeWindow.onMessage = function onMessage(evt) { //right now the message is just the cycle #, so refresh the panels
-    console.log('onMessagehit');
-    var json = JSON.parse(evt.data)
-    if (json.ping) { //ok
-        console.debug("ping : " + json.ping)
-        return
-    }
-    console.log("websocket received message : " + evt.data)
-
-    if (json.messageType == "cycleInfo") { //update time
-        unsafeWindow.updateTime(json.cycle, json.fraction, json.cycleDurationEstimation)
-        //  } else if (json.messageType == "cycleStart") { //update time
-        //      updateTime(json.cycle, 0)
-    } else if (json.messageType == "cycleCompleted") {
-        if (selectedAirlineId) {
-            refreshPanels(selectedAirlineId)
+// Keep the game's built-in wall-clock updateTime; only wrap onMessage to invalidate caches on new cycles.
+const _origOnMessage = unsafeWindow.onMessage;
+if (typeof _origOnMessage === 'function') {
+    unsafeWindow.onMessage = function onMessage(evt) {
+        try {
+            const json = JSON.parse(evt.data);
+            if (json && json.messageType === 'cycleCompleted') {
+                invalidateAirlineCaches();
+            }
+        } catch (e) {
+            // Ignore non-JSON frames and let original handler process them
         }
-    } else if (json.messageType == "broadcastMessage") {
-        queuePrompt("broadcastMessagePopup", json.message)
-    } else if (json.messageType == "airlineMessage") {
-        queuePrompt("airlineMessagePopup", json.message)
-    } else if (json.messageType == "notice") {
-        queueNotice(json)
-    } else if (json.messageType == "tutorial") {
-        queueTutorialByJson(json)
-    } else if (json.messageType == "pendingAction") {
-        handlePendingActions(json.actions)
-    } else {
-        console.warn("unknown message type " + evt.data)
-    }
+        return _origOnMessage.apply(this, arguments);
+    };
 }
 
 function launch(){
@@ -1211,6 +1739,11 @@ function launch(){
         });
 
         linksTable.append(rows)
+        if (loadedLinks.length == 0) {
+            $('#linksCanvas .noLinkTips').show();
+        } else {
+            $('#linksCanvas .noLinkTips').hide();
+        }
     }
 
     unsafeWindow.refreshLinkDetails = async function refreshLinkDetails(linkId) {
@@ -1229,149 +1762,19 @@ function launch(){
         const { link, linkCompetition, linkHistory } = await linkDetailsPromise; // link details loaded if needed for something later
     }
 
-    // Data and logic replicated from the Scala backend code
-    const FlightType = {
-        SHORT_HAUL_DOMESTIC: "Short-haul Domestic",
-        MEDIUM_HAUL_DOMESTIC: "Medium-haul Domestic",
-        LONG_HAUL_DOMESTIC: "Long-haul Domestic",
-        SHORT_HAUL_INTERNATIONAL: "Short-haul International",
-        MEDIUM_HAUL_INTERNATIONAL: "Medium-haul International",
-        LONG_HAUL_INTERNATIONAL: "Long-haul International",
-        SHORT_HAUL_INTERCONTINENTAL: "Short-haul Intercontinental",
-        MEDIUM_HAUL_INTERCONTINENTAL: "Medium-haul Intercontinental",
-        LONG_HAUL_INTERCONTINENTAL: "Long-haul Intercontinental",
-        ULTRA_LONG_HAUL_INTERCONTINENTAL: "Ultra long-haul Intercontinental",
-    };
-
-    const FlightCategory = {
-        DOMESTIC: "DOMESTIC",
-        INTERNATIONAL: "INTERNATIONAL",
-        INTERCONTINENTAL: "INTERCONTINENTAL"
-    };
-
-    const getFlightCategory = (flightType) => {
-        if (flightType.includes("Domestic")) {
-            return FlightCategory.DOMESTIC;
-        } else if (flightType.includes("Intercontinental")) {
-            return FlightCategory.INTERCONTINENTAL;
-        } else if (flightType.includes("International")) {
-            return FlightCategory.INTERNATIONAL;
-        }
-        return undefined; // Should not happen with valid data
-    };
-
-
-    const staffScheme = (() => {
-        const basicLookup = {
-            SHORT_HAUL_DOMESTIC: 8,
-            MEDIUM_HAUL_DOMESTIC: 10,
-            LONG_HAUL_DOMESTIC: 12,
-            SHORT_HAUL_INTERNATIONAL: 10,
-            MEDIUM_HAUL_INTERNATIONAL: 15,
-            LONG_HAUL_INTERNATIONAL: 20,
-            SHORT_HAUL_INTERCONTINENTAL: 15,
-            MEDIUM_HAUL_INTERCONTINENTAL: 25,
-            LONG_HAUL_INTERCONTINENTAL: 30,
-            ULTRA_LONG_HAUL_INTERCONTINENTAL: 30,
-        };
-
-        const multiplyFactorLookup = {
-            SHORT_HAUL_DOMESTIC: 2,
-            MEDIUM_HAUL_DOMESTIC: 2,
-            LONG_HAUL_DOMESTIC: 2,
-            SHORT_HAUL_INTERNATIONAL: 2,
-            MEDIUM_HAUL_INTERNATIONAL: 2,
-            LONG_HAUL_INTERNATIONAL: 2,
-            SHORT_HAUL_INTERCONTINENTAL: 3,
-            MEDIUM_HAUL_INTERCONTINENTAL: 3,
-            LONG_HAUL_INTERCONTINENTAL: 4,
-            ULTRA_LONG_HAUL_INTERCONTINENTAL: 4,
-        };
-
-        const lookup = {};
-        for (const key in FlightType) {
-            const flightType = key;
-            const basic = basicLookup[flightType];
-            const multiplyFactor = multiplyFactorLookup[flightType];
-            const staffPerFrequency = (2.0 / 5) * multiplyFactor;
-            const staffPer1000Pax = 1 * multiplyFactor;
-            lookup[flightType] = {
-                basic: basic,
-                perFrequencyStaff: staffPerFrequency,
-                per1000PaxStaff: staffPer1000Pax,
-            };
-        }
-        return lookup;
-    })();
-
     /**
-     * Calculates the link's staff info based on the formula directly, without an API call.
-     * This function replicates the server-side logic found in getOfficeStaffBreakdown and applies hub specialization modifiers.
+     * Calculates the link's staff info based on the game formula without an API call.
+     * Replicates Link.getOfficeStaffBreakdown and AirlineBase.getStaffModifier (including EFFICIENCY).
      */
     async function _getOvertimeAndStaffInfoForLink(link) {
-        // Convert the human-readable flightType from the link object to the internal enum-style key.
-        // e.g., "Short-haul International" -> "SHORT_HAUL_INTERNATIONAL"
-        const flightTypeKey = link.flightType.toUpperCase().replace(/-/g, "_").replace(/ /g, "_");
-
-        // --- Calculate the airline base modifier ---
-        let airlineBaseModifier = 1.0;
-        const fromAirportBase = activeAirline.baseAirports.find(base => base.airportId === link.fromAirportId);
-
-        if (fromAirportBase && fromAirportBase.specializations) {
-            const flightCategory = getFlightCategory(link.flightType);
-            const isDomestic = flightCategory === FlightCategory.DOMESTIC;
-
-            const hasDomesticHub = fromAirportBase.specializations.some(spec => spec.id === 'DOMESTIC_HUB');
-            const hasInternationalHub = fromAirportBase.specializations.some(spec => spec.id === 'INTERNATIONAL_HUB');
-
-            if (hasDomesticHub) {
-                // "Reduce staff required for domestic flight by 20%", "Increase staff required for international flight by 20%"
-                airlineBaseModifier = isDomestic ? 0.8 : 1.2;
-            } else if (hasInternationalHub) {
-                airlineBaseModifier = isDomestic ? 1.2 : 0.8;
-            }
-        }
-
-
-        let staffBreakdown;
-
-        if (link.frequency === 0) {
-            staffBreakdown = {
-                basic: 0,
-                frequency: 0,
-                capacity: 0,
-                modifier: airlineBaseModifier,
-                total: 0,
-            };
-        } else {
-            const scheme = staffScheme[flightTypeKey];
-            if (!scheme) {
-                console.error("Could not find staff scheme for flight type:", flightTypeKey);
-                return {
-                    staffBreakdown: { basic: 0, frequency: 0, capacity: 0, modifier: 0, total: 0 }
-                };
-            }
-
-            const basicStaff = scheme.basic;
-            const frequencyStaff = scheme.perFrequencyStaff * link.frequency;
-            const capacityStaff = (scheme.per1000PaxStaff * link.capacity.total) / 1000;
-
-            const total = Math.trunc(
-                (basicStaff + frequencyStaff + capacityStaff) * airlineBaseModifier
-            );
-
-            staffBreakdown = {
-                basic: basicStaff,
-                frequency: frequencyStaff,
-                capacity: capacityStaff,
-                modifier: airlineBaseModifier,
-                total: total,
-            };
-        }
-        console.log(staffBreakdown)
-
         return {
-            staffBreakdown: staffBreakdown
+            staffBreakdown: calculateOfficeStaffBreakdown(
+                link.fromAirportId,
+                link.flightType,
+                link.frequency,
+                link.capacity.total,
+                activeAirline
+            ),
         };
     }
 
@@ -1806,74 +2209,30 @@ $(document).ready(() => setTimeout(() => launch(), 1000));
 // Begin Cost per PAX
 console.log("Plane score script loading");
 
-// New constants from the provided formula
-const FUEL_UNIT_COST = 0.0043;
-const MAX_ASCEND_DISTANCE_1 = 180;
-const MAX_ASCEND_DISTANCE_2 = 250;
-const MAX_ASCEND_DISTANCE_3 = 1000;
-const ASCEND_FUEL_BURN_MULTIPLIER_1 = 32;
-const ASCEND_FUEL_BURN_MULTIPLIER_2 = 13;
-const ASCEND_FUEL_BURN_MULTIPLIER_3 = 2;
+let fuelPriceUserEdited = false;
 
-function calcFlightTime(plane, distance) {
-    let min = Math.min;
-    let max = Math.max;
-    let speed = plane.speed * (plane.airplaneType.toUpperCase() == "SUPERSONIC" ? 1.5 : 1);
-    let a = min(distance, 300);
-    let b = min(max(0, distance - a), 400);
-    let c = min(max(0, distance - (a + b)), 400);
-    let d = max(0, distance - (a + b + c));
-
-    let time_flight = a / min(speed, 350) + b / min(speed, 500) + c / min(speed, 700) + d / speed;
-    return time_flight * 60;
-}
-
-function computeFuelCost(fuelBurn, distance, frequency) {
-    let baseCost = 0;
-
-    if (distance <= MAX_ASCEND_DISTANCE_1 * 2) {
-        // Condition 1: Short distance
-        let ascendDistance = distance / 2;
-        let descendDistance = distance / 2;
-        baseCost = (fuelBurn * ASCEND_FUEL_BURN_MULTIPLIER_1 * ascendDistance + fuelBurn * descendDistance);
-    } else if (distance <= MAX_ASCEND_DISTANCE_2 * 2) {
-        // Condition 2: Medium distance
-        let ascendDistance1 = MAX_ASCEND_DISTANCE_1;
-        let ascendDistance2 = distance / 2 - ascendDistance1;
-        let cruiseDescendDistance = distance - ascendDistance1 - ascendDistance2;
-        baseCost = (fuelBurn * ASCEND_FUEL_BURN_MULTIPLIER_1 * ascendDistance1 +
-                    fuelBurn * ASCEND_FUEL_BURN_MULTIPLIER_2 * ascendDistance2 +
-                    fuelBurn * cruiseDescendDistance);
-    } else if (distance <= MAX_ASCEND_DISTANCE_3 * 2) {
-        // Condition 3: Medium-Long distance (New)
-        let ascendDistance1 = MAX_ASCEND_DISTANCE_1;
-        let ascendDistance2 = MAX_ASCEND_DISTANCE_2;
-        let ascendDistance3 = distance / 2 - ascendDistance1 - ascendDistance2;
-        let cruiseDescendDistance = distance - ascendDistance1 - ascendDistance2 - ascendDistance3;
-        baseCost = (fuelBurn * ASCEND_FUEL_BURN_MULTIPLIER_1 * ascendDistance1 +
-                    fuelBurn * ASCEND_FUEL_BURN_MULTIPLIER_2 * ascendDistance2 +
-                    fuelBurn * ASCEND_FUEL_BURN_MULTIPLIER_3 * ascendDistance3 +
-                    fuelBurn * cruiseDescendDistance);
-    } else {
-        // Condition 4: Long distance
-        let ascendDistance1 = MAX_ASCEND_DISTANCE_1;
-        let ascendDistance2 = MAX_ASCEND_DISTANCE_2;
-        let ascendDistance3 = MAX_ASCEND_DISTANCE_3;
-        let cruiseDescendDistance = distance - ascendDistance1 - ascendDistance2 - ascendDistance3;
-        baseCost = (fuelBurn * ASCEND_FUEL_BURN_MULTIPLIER_1 * ascendDistance1 +
-                    fuelBurn * ASCEND_FUEL_BURN_MULTIPLIER_2 * ascendDistance2 +
-                    fuelBurn * ASCEND_FUEL_BURN_MULTIPLIER_3 * ascendDistance3 +
-                    fuelBurn * cruiseDescendDistance);
+function syncFuelPriceFromActiveAirline() {
+    if (fuelPriceUserEdited) {
+        return;
     }
-
-    let totalFuelCost = baseCost * FUEL_UNIT_COST * frequency;
-
-    return Math.floor(totalFuelCost);
+    const fuelPriceInput = document.getElementById("fuel_price");
+    if (!fuelPriceInput) {
+        return;
+    }
+    const airline = getActiveAirline();
+    if (airline && Number.isFinite(airline.oilPrice)) {
+        fuelPriceInput.value = formatFuelPriceLabel(airline.oilPrice);
+    }
 }
 
 function getFuelPriceInputValue() {
+    syncFuelPriceFromActiveAirline();
     let fuelPriceInput = document.getElementById("fuel_price");
     if (!fuelPriceInput) {
+        const airline = getActiveAirline();
+        if (airline && Number.isFinite(airline.oilPrice)) {
+            return airline.oilPrice;
+        }
         return DEFAULT_FUEL_PRICE;
     }
 
@@ -1881,12 +2240,12 @@ function getFuelPriceInputValue() {
     return Number.isFinite(fuelPrice) ? fuelPrice : DEFAULT_FUEL_PRICE;
 }
 
-function getCostPlusFuelPerPax(costPerPax, fuelBurn, capacity, fuelPrice) {
-    if (!capacity || capacity <= 0 || !Number.isFinite(costPerPax)) {
-        return costPerPax;
+function getOilAdjustedCostPerPax(nonFuelWeeklyCost, accountingFuelWeeklyCost, totalWeeklyPax, fuelPrice) {
+    if (!totalWeeklyPax || totalWeeklyPax <= 0) {
+        return Number.NaN;
     }
-
-    return costPerPax + (fuelBurn / capacity) * fuelPrice;
+    const adjustedFuelCost = computeEffectiveFuelCost(accountingFuelWeeklyCost, fuelPrice);
+    return (nonFuelWeeklyCost + adjustedFuelCost) / totalWeeklyPax;
 }
 
 function formatFuelPriceLabel(fuelPrice) {
@@ -1901,28 +2260,6 @@ function formatPaybackWeeks(weeks) {
         return `${(weeks / 52).toFixed(1)}y`;
     }
     return `${weeks.toFixed(1)}w`;
-}
-
-function _getPlaneCategoryFor(plane) {
-    switch (plane.airplaneType.toUpperCase()) {
-        case 'LIGHT':
-        case 'SMALL':
-            return 1;
-        case 'REGIONAL':
-            return 3;
-        case 'MEDIUM':
-            return 8;
-        case 'LARGE':
-            return 12;
-        case 'EXTRA LARGE':
-        case 'X_LARGE':
-            return 15;
-        case 'JUMBO':
-            return 18;
-        case 'SUPERSONIC':
-            return 12;
-    }
-    console.error(`BAC+CPP:Error:: Cannot get category for plane ${JSON.stringify(plane)}`)
 }
 
 const AIRCRAFT_SIZE_BUCKETS = {
@@ -1998,51 +2335,25 @@ unsafeWindow.updateAirplaneModelTable = function(sortProperty, sortOrder) {
     const selectedAircraftSizes = getSelectedAircraftSizeFilters();
     let fuelPrice = getFuelPriceInputValue();
 
+    const currentAirline = getActiveAirline();
+    if (
+        currentAirline &&
+        currentAirline.id &&
+        cachedMaintenanceFactorState.airlineId !== currentAirline.id &&
+        !cachedMaintenanceFactorState.promise
+    ) {
+        getMaintenanceFactor(currentAirline.id).then(() => {
+            if (Array.isArray(loadedModelsOwnerInfo) && loadedModelsOwnerInfo.length > 0) {
+                unsafeWindow.updateAirplaneModelTable();
+            }
+        });
+    }
+
+    const maintenanceQuality = getActiveAirlineMaintenanceQuality();
+    const maintenanceFactor = getCachedMaintenanceFactorSync();
+
     for (let plane of loadedModelsOwnerInfo) {
         plane.isOwned = ((plane.assignedAirplanes.length + plane.availableAirplanes.length + plane.constructingAirplanes.length) !== 0);
-
-        if(plane.range < distance || plane.runwayRequirement > runway) {
-            plane.cpp = -1;
-            plane.max_rotation = -1;
-            //continue;
-        }
-        var plane_category = _getPlaneCategoryFor(plane);
-        let flightDuration = calcFlightTime(plane, distance) ;
-        let price = plane.price;
-        /* if( plane.originalPrice){
-            price = plane.originalPrice;
-        } */
-
-        let maxFlightMinutes = 4 * 24 * 60;
-        let frequency = Math.floor(maxFlightMinutes / ((flightDuration + plane.turnaroundTime)*2));
-
-        let flightTime = frequency * 2 * (flightDuration + plane.turnaroundTime);
-        let planeUtilisation = flightTime / maxFlightMinutes;
-        let utilisation = planeUtilisation;
-
-        let decayRate = 100 / (plane.lifespan * 3) * (1 + 2 * planeUtilisation);
-        let depreciationRate = Math.floor(price * (decayRate / 100) * utilisation);
-        let maintenance = plane.capacity * 100 * utilisation;
-
-        let airport_fee = (500 * plane_category + plane.capacity * 10) * 2;
-        let crew_cost = plane.capacity * (flightDuration / 60) * 12 ;
-        let inflight_cost = (20 + 8 * flightDuration / 60) * plane.capacity * 2;
-
-        plane.max_rotation = frequency;
-        plane.scheduled_rotation = max_scheduled > 0 ? Math.min(plane.max_rotation, max_scheduled) : plane.max_rotation;
-        plane.weekly_capacity = plane.capacity * plane.scheduled_rotation;
-        plane.fbpf = computeFuelCost(plane.fuelBurn, distance, 1);
-        plane.fuel_total = ((plane.fbpf + airport_fee + inflight_cost + crew_cost) * plane.max_rotation + depreciationRate + maintenance);
-        plane.cpp = plane.fuel_total / (plane.capacity * plane.max_rotation);
-        plane.cpp_plus_fuel = getCostPlusFuelPerPax(plane.cpp, plane.fuelBurn, plane.capacity, fuelPrice);
-        plane.fuel_per_pax = (plane.capacity > 0) ? ((plane.fuelBurn / plane.capacity) * fuelPrice) : 0;
-        plane.max_capacity = plane.weekly_capacity;
-        const costPerPaxForProfit = use_flight_total ? plane.cpp_plus_fuel : plane.cpp;
-        plane.expected_profit_weekly = Number.isFinite(costPerPaxForProfit)
-            ? (assumed_economy_ticket_price - costPerPaxForProfit) * plane.weekly_capacity
-            : Number.NaN;
-        plane.payback_weeks = plane.expected_profit_weekly > 0 ? (plane.price / plane.expected_profit_weekly) : Number.POSITIVE_INFINITY;
-
         plane.discountPercent = (plane.originalPrice) ? Math.round(100 - (plane.price / plane.originalPrice * 100)) : 0;
 
         if (!plane.in_use) {
@@ -2059,14 +2370,69 @@ unsafeWindow.updateAirplaneModelTable = function(sortProperty, sortOrder) {
             });
         }
 
-        plane.shouldShow = ((plane.cpp === -1)
-           || (plane.max_capacity < min_capacity)
-           || (plane.capacity < min_capacity_per_rotation)
-           || (plane.range < distance)
-           || (plane.runwayRequirement > runway)
-           || (!isAircraftSizeEnabledForCapacity(plane.capacity, selectedAircraftSizes))
-           || (plane.in_use < min_circulation && !plane.isOwned)
-           || (owned_only && !plane.isOwned)) === false;
+        if (plane.range < distance || plane.runwayRequirement > runway) {
+            plane.max_rotation = 0;
+            plane.scheduled_rotation = 0;
+            plane.weekly_capacity = 0;
+            plane.max_capacity = 0;
+            plane.fbpf = 0;
+            plane.fuel_total = Number.POSITIVE_INFINITY;
+            plane.cpp = Number.POSITIVE_INFINITY;
+            plane.cpp_plus_fuel = Number.POSITIVE_INFINITY;
+            plane.fuel_per_pax = 0;
+            plane.expected_profit_weekly = Number.NaN;
+            plane.payback_weeks = Number.POSITIVE_INFINITY;
+            plane.shouldShow = false;
+            continue;
+        }
+
+        const flightDuration = calcFlightTime(plane, distance);
+        const frequency = Math.floor(MAX_FLIGHT_MINUTES / ((flightDuration + plane.turnaroundTime) * 2));
+        const scheduledRotation = max_scheduled > 0 ? Math.min(frequency, max_scheduled) : frequency;
+        const activeFrequency = scheduledRotation;
+
+        const flightTime = activeFrequency * 2 * (flightDuration + plane.turnaroundTime);
+        const planeUtilisation = flightTime / MAX_FLIGHT_MINUTES;
+
+        // Dedicated single-route plane pays 100% of its weekly depreciation and maintenance (assignmentWeight = 1.0)
+        const depreciationRate = computeWeeklyDepreciation(plane, planeUtilisation, 1.0);
+        const maintenance = computeWeeklyMaintenance(plane, 1.0, maintenanceQuality, maintenanceFactor);
+
+        const airportFeesPerFlight = computeAirportFeesPerFlight(plane, null, null, activeAirline);
+        const airportFeesWeekly = airportFeesPerFlight * activeFrequency;
+        const crewCostWeekly = computeCrewCost(flightDuration, plane.capacity * activeFrequency);
+        const inflightCostWeekly = computeInflightCost(flightDuration, plane.capacity * activeFrequency, 3); // 3-star baseline
+        const accountingFuelWeekly = computeFuelCost(plane.fuelBurn, distance, activeFrequency, 1.0);
+        const effectiveFuelWeekly = computeEffectiveFuelCost(accountingFuelWeekly, fuelPrice);
+
+        const nonFuelWeekly = airportFeesWeekly + inflightCostWeekly + crewCostWeekly + depreciationRate + maintenance;
+        const weeklyCapacity = plane.capacity * activeFrequency;
+
+        plane.max_rotation = frequency;
+        plane.scheduled_rotation = scheduledRotation;
+        plane.weekly_capacity = weeklyCapacity;
+        plane.max_capacity = weeklyCapacity;
+        plane.fbpf = computeFuelCost(plane.fuelBurn, distance, 1, 1.0);
+        plane.fuel_total = nonFuelWeekly + accountingFuelWeekly;
+        plane.cpp = weeklyCapacity > 0 ? (plane.fuel_total / weeklyCapacity) : Number.POSITIVE_INFINITY;
+        plane.cpp_plus_fuel = getOilAdjustedCostPerPax(nonFuelWeekly, accountingFuelWeekly, weeklyCapacity, fuelPrice);
+        plane.fuel_per_pax = weeklyCapacity > 0 ? (effectiveFuelWeekly / weeklyCapacity) : 0;
+
+        const costPerPaxForProfit = use_flight_total ? plane.cpp_plus_fuel : plane.cpp;
+        plane.expected_profit_weekly = Number.isFinite(costPerPaxForProfit)
+            ? (assumed_economy_ticket_price - costPerPaxForProfit) * plane.weekly_capacity
+            : Number.NaN;
+        plane.payback_weeks = plane.expected_profit_weekly > 0 ? (plane.price / plane.expected_profit_weekly) : Number.POSITIVE_INFINITY;
+
+        plane.shouldShow = (
+            (plane.max_capacity < min_capacity)
+            || (plane.capacity < min_capacity_per_rotation)
+            || (plane.range < distance)
+            || (plane.runwayRequirement > runway)
+            || (!isAircraftSizeEnabledForCapacity(plane.capacity, selectedAircraftSizes))
+            || (plane.in_use < min_circulation && !plane.isOwned)
+            || (owned_only && !plane.isOwned)
+        ) === false;
     }
 
     if (!sortProperty && !sortOrder) {
@@ -2169,10 +2535,10 @@ unsafeWindow.updateAirplaneModelTable = function(sortProperty, sortOrder) {
         let displayedCpp = use_flight_total ? modelOwnerInfo.cpp_plus_fuel : modelOwnerInfo.cpp;
         let fuelCostPerPax = modelOwnerInfo.fuel_per_pax;
         let cppTooltip = use_flight_total
-            ? (`${commaSeparateNumber(Math.round(modelOwnerInfo.cpp))} + ${commaSeparateNumber(Math.round(fuelCostPerPax))} fuel (@$${formatFuelPriceLabel(fuelPrice)})`)
-            : (`${commaSeparateNumber(Math.round(modelOwnerInfo.fuel_total))}/total (${commaSeparateNumber(Math.round(modelOwnerInfo.cpp * modelOwnerInfo.capacity))}/flight)`);
+            ? (`Oil-adjusted @$${formatFuelPriceLabel(fuelPrice)}/bbl (base @$${DEFAULT_OIL_PRICE}: $${commaSeparateNumber(Math.round(modelOwnerInfo.cpp))}, fuel: $${commaSeparateNumber(Math.round(fuelCostPerPax))}/pax)`)
+            : (`$${commaSeparateNumber(Math.round(modelOwnerInfo.fuel_total))}/wk ($${commaSeparateNumber(Math.round(modelOwnerInfo.cpp * modelOwnerInfo.capacity))}/flight) at $${DEFAULT_OIL_PRICE}/bbl base oil`);
         row.append("<div class='cell' align='right' style='"+ getStyleFromTier(getTierFromPercent(-1*displayedCpp, -1*cppMax, -1*cppMin)) +"' title='"+ cppTooltip +"'>" + commaSeparateNumber(Math.round(displayedCpp)) + "</div>")
-        row.append("<div class='cell' align='right' style='" + getFuelPerPaxStyle(fuelCostPerPax) + "' title='Fuel cost per pax at @$" + formatFuelPriceLabel(fuelPrice) + "'>" + "$" + commaSeparateNumber(Math.round(fuelCostPerPax)) + "</div>")
+        row.append("<div class='cell' align='right' style='" + getFuelPerPaxStyle(fuelCostPerPax) + "' title='Fuel cost per pax at @$" + formatFuelPriceLabel(fuelPrice) + "/bbl'>" + "$" + commaSeparateNumber(Math.round(fuelCostPerPax)) + "</div>")
         let roundedExpectedProfit = Math.round(modelOwnerInfo.expected_profit_weekly);
         let expectedProfitText = Number.isFinite(roundedExpectedProfit)
             ? ((roundedExpectedProfit < 0 ? "-" : "") + "$" + commaSeparateNumber(Math.abs(roundedExpectedProfit)))
@@ -2229,7 +2595,7 @@ if (columnWidthPercents.reduce((sum, val) => sum += val, 0) !== 100) {
 
 $("#airplaneModelSortHeader").append("<div class=\"cell clickable\" title=\"Scheduled flights per week (capped by Max Scheduled when set)\" data-sort-property=\"scheduled_rotation\" data-sort-order=\"ascending\" onclick=\"toggleAirplaneModelTableSortOrder($(this))\" align=\"right\">Sched</div>");
 $("#airplaneModelSortHeader").append("<div class=\"cell clickable\" title=\"Cost Per Pax\" data-sort-property=\"cpp\" data-sort-order=\"ascending\" onclick=\"toggleAirplaneModelTableSortOrder($(this))\" align=\"right\">$/🧍</div>");
-$("#airplaneModelSortHeader").append("<div class=\"cell clickable\" title=\"Fuel cost per pax (uses Fuel input)\" data-sort-property=\"fuel_per_pax\" data-sort-order=\"ascending\" onclick=\"toggleAirplaneModelTableSortOrder($(this))\" align=\"right\">Fuel/🧍</div>");
+$("#airplaneModelSortHeader").append("<div class=\"cell clickable\" title=\"Fuel cost per pax (uses Fuel input $/bbl and Dist)\" data-sort-property=\"fuel_per_pax\" data-sort-order=\"ascending\" onclick=\"toggleAirplaneModelTableSortOrder($(this))\" align=\"right\">Fuel/🧍</div>");
 $("#airplaneModelSortHeader").append("<div class=\"cell clickable\" title=\"Expected weekly profit (assumes all economy ticket price)\" data-sort-property=\"expected_profit_weekly\" data-sort-order=\"descending\" onclick=\"toggleAirplaneModelTableSortOrder($(this))\" align=\"right\">$/wk</div>");
 $("#airplaneModelSortHeader").append("<div class=\"cell clickable\" title=\"Payback time in weeks\" data-sort-property=\"payback_weeks\" data-sort-order=\"ascending\" onclick=\"toggleAirplaneModelTableSortOrder($(this))\" align=\"right\">Payback</div>");
 $("#airplaneModelSortHeader").append("<div class=\"cell clickable\" title=\"Discount Percent (influcenced by demand & brand loyalties)\" data-sort-property=\"discountPercent\" data-sort-order=\"descending\" onclick=\"toggleAirplaneModelTableSortOrder($(this))\" align=\"right\">%🔽</div>");
@@ -2335,7 +2701,7 @@ $marketFilterHeader.append(`
     </div>
     <div class="bac-market-filter-row bac-market-filter-row-2">
         <div class="cell detailsSelection bac-market-filter-item">Ticket (Eco): <input type="text" id="assumed_economy_ticket_price" value="${DEFAULT_ASSUMED_ECONOMY_TICKET_PRICE}" /></div>
-        <div class="cell detailsSelection bac-market-filter-item">Fuel: <input type="text" id="fuel_price" value="${DEFAULT_FUEL_PRICE}" /></div>
+        <div class="cell detailsSelection bac-market-filter-item" title="Oil price ($/barrel); auto-filled from current market oil price">Fuel: <input type="text" id="fuel_price" value="${DEFAULT_FUEL_PRICE}" /></div>
         <div class="cell detailsSelection bac-market-filter-item bac-market-size-cell">
             Size:
             <label for="size_filter_light" title="7-68 pax">Light <input type="checkbox" id="size_filter_light" checked /></label>
@@ -2345,7 +2711,7 @@ $marketFilterHeader.append(`
         </div>
         <div class="cell detailsSelection bac-market-filter-item bac-market-toggle-cell">
             <label for="owned_only">Owned <input type="checkbox" id="owned_only" /></label>
-            <label for="use_flight_total">Flight Fuel Total <input type="checkbox" id="use_flight_total" /></label>
+            <label for="use_flight_total" title="Re-price fuel from $70/bbl accounting base to the Fuel input ($/bbl)">Oil-Adj Fuel <input type="checkbox" id="use_flight_total" /></label>
         </div>
     </div>
 `);
@@ -2375,6 +2741,10 @@ var newDataFilterElements = [
     '#owned_only',
     '#use_flight_total',
 ]
+
+$('#fuel_price').on('input change', function() {
+    fuelPriceUserEdited = true;
+});
 
 for (var el of newDataFilterElements) {
     $(el).change(function(){unsafeWindow.updateAirplaneModelTable()});
@@ -2407,19 +2777,22 @@ let observer = new MutationObserver(function(mutations) {
     });
 });
 
-observer.observe(
-    document.getElementById('planLinkServiceLevel'), {
-        attributes: true,
-        attributeFilter: ['value']
-    }
-);
+const planLinkServiceLevelEl = document.getElementById('planLinkServiceLevel');
+if (planLinkServiceLevelEl) {
+    observer.observe(
+        planLinkServiceLevelEl, {
+            attributes: true,
+            attributeFilter: ['value']
+        }
+    );
+}
 
 unsafeWindow.updateTotalValues = function(){
     _updateTotalValues();
     unsafeWindow.updateModelInfo(_modelId);
 }
 
-unsafeWindow.updatePlanLinkInfo = function(linkInfo){
+unsafeWindow.updatePlanLinkInfo = function(linkInfo, isRefresh){
     //console.log(linkInfo);
     unsafeWindow.latestActiveLink = activeLink = linkInfo;
 
@@ -2432,7 +2805,21 @@ unsafeWindow.updatePlanLinkInfo = function(linkInfo){
     airportFrom = airports.find(a => a.id == linkInfo.fromAirportId)
     airportTo = airports.find(a => a.id == linkInfo.toAirportId)
 
-    _updatePlanLinkInfo(linkInfo);
+    const currentAirline = getActiveAirline();
+    if (
+        currentAirline &&
+        currentAirline.id &&
+        cachedMaintenanceFactorState.airlineId !== currentAirline.id &&
+        !cachedMaintenanceFactorState.promise
+    ) {
+        getMaintenanceFactor(currentAirline.id).then(() => {
+            if (_modelId !== -1 && activeLink) {
+                unsafeWindow.updateModelInfo(_modelId);
+            }
+        });
+    }
+
+    _updatePlanLinkInfo(linkInfo, isRefresh);
 }
 
 let _updateModelInfo = unsafeWindow.updateModelInfo;
@@ -2444,138 +2831,96 @@ unsafeWindow.updateModelInfo = function(modelId) {
     _modelId = modelId;
 
     let model = loadedModelsById[modelId];
+    if (!model || !activeLink || !airportFrom || !airportTo) {
+        return;
+    }
     let linkModel = activeLink.modelPlanLinkInfo.find(plane => plane.modelId == modelId);
+    if (!linkModel) {
+        return;
+    }
 
-    //console.log({loadedModelsById, model, linkModel})
-    let serviceLevel = parseInt($("#planLinkServiceLevel").val());
+    let serviceLevel = parseInt($("#planLinkServiceLevel").val(), 10);
     let frequency = 0;
 
-    let plane_category = _getPlaneCategoryFor(model);
-
-    let baseSlotFee = 0;
-
-    switch (airportFrom.size){
-        case 1 :
-        case 2 : baseSlotFee=50;break;
-        case 3 : baseSlotFee=80;break;
-        case 4 : baseSlotFee=150;break;
-        case 5 : baseSlotFee=250;break;
-        case 6 : baseSlotFee=350;break;
-        default: baseSlotFee=500;break;
-    }
-
-    switch (airportTo.size){
-        case 1 :
-        case 2 : baseSlotFee+=50;break;
-        case 3 : baseSlotFee+=80;break;
-        case 4 : baseSlotFee+=150;break;
-        case 5 : baseSlotFee+=250;break;
-        case 6 : baseSlotFee+=350;break;
-        default: baseSlotFee+=500;break;
-    }
-
-    let serviceLevelCost = 1;
-
-    switch (serviceLevel) {
-        case 2:serviceLevelCost=4;break;
-        case 3:serviceLevelCost=8;break;
-        case 4:serviceLevelCost=13;break;
-        case 5:serviceLevelCost=20;break;
-    }
-
-    let basic = 0;
-    let multiplyFactor = 2;
-    if (airportFrom.countryCode == airportTo.countryCode) {
-        if (activeLink.distance <= 1000) {
-            basic = 8;
-        } else if (activeLink.distance <= 3000) {
-            basic = 10;
-        } else {
-            basic = 12;
-        }
-    } else if (airportFrom.zone == airportTo.zone){
-        if (activeLink.distance <= 2000) {
-            basic = 10;
-        } else if (activeLink.distance <= 4000) {
-            basic = 15;
-        } else {
-            basic = 20;
-        }
-    } else {
-        if (activeLink.distance <= 2000) {
-            basic = 15;
-            multiplyFactor = 3;
-        } else if (activeLink.distance <= 5000) {
-            basic = 25;
-            multiplyFactor = 3;
-        } else if (activeLink.distance <= 12000) {
-            basic = 30;
-            multiplyFactor = 4;
-        } else {
-            basic = 30;
-            multiplyFactor = 4;
-        }
-    }
-
-    let staffPerFrequency = multiplyFactor * 0.4;
-    let staffPer1000Pax = multiplyFactor;
-
-
-    let durationInHour = linkModel.duration / 60;
-
-    let price = model.price;
-    /* if( model.originalPrice){
-        price = model.originalPrice;
-    } */
-    let baseDecayRate = 100 / model.lifespan;
+    const maintenanceQuality = getActiveAirlineMaintenanceQuality();
+    const maintenanceFactor = getCachedMaintenanceFactorSync();
 
     let maintenance = 0;
     let depreciationRate = 0;
+    let classWeeklyCapacity = { economy: 0, business: 0, first: 0 };
+    let hasClassCapacity = false;
 
     for (let row of $(".frequencyDetail .airplaneRow")) {
         let airplane = $(row).data("airplane");
-        let freq = parseInt($(row).children(".frequency").val());
-        let futureFreq = freq - airplane.frequency;
+        if (!airplane) {
+            continue;
+        }
+        let freq = parseInt($(row).children(".frequency").val(), 10) || 0;
+        if (freq <= 0) {
+            continue;
+        }
+        let futureFreq = freq - (airplane.frequency || 0);
         let flightTime = freq * 2 * (linkModel.duration + model.turnaroundTime);
 
         let availableFlightMinutes = airplane.availableFlightMinutes - (futureFreq * 2 * (linkModel.duration + model.turnaroundTime));
+        let totalUsedMinutes = airplane.maxFlightMinutes - availableFlightMinutes;
+        if (totalUsedMinutes <= 0) {
+            continue;
+        }
 
-        let utilisation = flightTime / (airplane.maxFlightMinutes - availableFlightMinutes);
-        let planeUtilisation = (airplane.maxFlightMinutes - availableFlightMinutes) / airplane.maxFlightMinutes;
+        let assignmentWeight = flightTime / totalUsedMinutes;
+        let planeUtilisation = totalUsedMinutes / airplane.maxFlightMinutes;
 
-        let decayRate = 100 / (model.lifespan * 3) * (1 + 2 * planeUtilisation);
+        depreciationRate += computeWeeklyDepreciation(model, planeUtilisation, assignmentWeight);
+        maintenance += computeWeeklyMaintenance(model, assignmentWeight, maintenanceQuality, maintenanceFactor);
 
-        depreciationRate += Math.floor(price * (decayRate / 100) * utilisation);
-
-        maintenance += model.capacity * 100 * utilisation;
+        if (airplane.configuration) {
+            hasClassCapacity = true;
+            classWeeklyCapacity.economy += (airplane.configuration.economy || 0) * freq;
+            classWeeklyCapacity.business += (airplane.configuration.business || 0) * freq;
+            classWeeklyCapacity.first += (airplane.configuration.first || 0) * freq;
+        }
 
         frequency += freq;
     }
 
-    if (frequency == 0){
-        let maxFlightMinutes = 4 * 24 * 60;
-        frequency = Math.floor(maxFlightMinutes / ((linkModel.duration + model.turnaroundTime)*2));
+    if (frequency === 0) {
+        frequency = Math.floor(MAX_FLIGHT_MINUTES / ((linkModel.duration + model.turnaroundTime) * 2));
 
         let flightTime = frequency * 2 * (linkModel.duration + model.turnaroundTime);
-        let availableFlightMinutes = maxFlightMinutes - flightTime;
-        let utilisation = flightTime / (maxFlightMinutes - availableFlightMinutes);
-        let planeUtilisation = (maxFlightMinutes - availableFlightMinutes) / maxFlightMinutes;
+        let planeUtilisation = flightTime / MAX_FLIGHT_MINUTES;
 
-        let decayRate = 100 / (model.lifespan * 3) * (1 + 2 * planeUtilisation);
-        depreciationRate += Math.floor(price * (decayRate / 100) * utilisation);
-        maintenance += model.capacity * 100 * utilisation;
+        depreciationRate += computeWeeklyDepreciation(model, planeUtilisation, 1.0);
+        maintenance += computeWeeklyMaintenance(model, 1.0, maintenanceQuality, maintenanceFactor);
     }
 
-    let fuelCost = computeFuelCost(model.fuelBurn, activeLink.distance, frequency);
-    let crewCost = model.capacity * durationInHour * 12 * frequency;
-    let airportFees = (baseSlotFee * plane_category + (Math.min(3, airportTo.size) + Math.min(3, airportFrom.size)) * model.capacity) * frequency;
-    let servicesCost = (20 + serviceLevelCost * durationInHour) * model.capacity * 2 * frequency;
-    let cost = fuelCost + crewCost + airportFees + depreciationRate + servicesCost + maintenance;
-    let costPerPax = cost / (model.capacity * frequency);
-    let fuelPrice = getFuelPriceInputValue();
-    let costPlusFuelPerPax = getCostPlusFuelPerPax(costPerPax, model.fuelBurn, model.capacity, fuelPrice);
+    const totalWeeklySeats = hasClassCapacity
+        ? (classWeeklyCapacity.economy + classWeeklyCapacity.business + classWeeklyCapacity.first)
+        : (model.capacity * frequency);
 
-    let staffTotal = Math.floor(basic + staffPerFrequency * frequency + staffPer1000Pax * model.capacity * frequency / 1000);
+    const fuelCost = computeFuelCost(model.fuelBurn, activeLink.distance, frequency, 1.0);
+    const crewCost = hasClassCapacity
+        ? computeCrewCost(linkModel.duration, classWeeklyCapacity)
+        : computeCrewCost(linkModel.duration, totalWeeklySeats);
+    const airportFees = computeAirportFeesPerFlight(model, airportFrom, airportTo, activeAirline) * frequency;
+    const servicesCost = computeInflightCost(linkModel.duration, totalWeeklySeats, serviceLevel);
+    const nonFuelCost = crewCost + airportFees + depreciationRate + servicesCost + maintenance;
+    const cost = fuelCost + nonFuelCost;
+    const costPerPax = totalWeeklySeats > 0 ? (cost / totalWeeklySeats) : 0;
+    const fuelPrice = getFuelPriceInputValue();
+    const oilAdjustedCostPerPax = getOilAdjustedCostPerPax(nonFuelCost, fuelCost, totalWeeklySeats, fuelPrice);
+
+    const flightTypeKey = activeLink.flightType
+        ? normalizeFlightTypeKey(activeLink.flightType)
+        : getFlightTypeKeyFromAirports(airportFrom, airportTo, activeLink.distance);
+    const staffBreakdown = calculateOfficeStaffBreakdown(
+        airportFrom.id,
+        flightTypeKey,
+        frequency,
+        totalWeeklySeats,
+        activeAirline
+    );
+    const staffTotal = staffBreakdown.total;
 
     $('#airplaneModelDetails #FCPF').text("$" + commaSeparateNumber(Math.floor(fuelCost)));
     $('#airplaneModelDetails #CCPF').text("$" + commaSeparateNumber(Math.floor(crewCost)));
@@ -2583,9 +2928,9 @@ unsafeWindow.updateModelInfo = function(modelId) {
     $('#airplaneModelDetails #depreciation').text("$" + commaSeparateNumber(Math.floor(depreciationRate)));
     $('#airplaneModelDetails #SSPF').text("$" + commaSeparateNumber(Math.floor(servicesCost)));
     $('#airplaneModelDetails #maintenance').text("$" + commaSeparateNumber(Math.floor(maintenance)));
-    $('#airplaneModelDetails #cpp').text("$" + commaSeparateNumber(Math.floor(costPerPax)) + " * " + (model.capacity * frequency));
-    $('#airplaneModelDetails #cpp_with_fuel').text("$" + commaSeparateNumber(Math.floor(costPlusFuelPerPax)) + " (fuel @$" + formatFuelPriceLabel(fuelPrice) + ")");
-    $('#airplaneModelDetails #cps').text("$" + commaSeparateNumber(Math.floor(cost / staffTotal)) + " * " + staffTotal);
+    $('#airplaneModelDetails #cpp').text("$" + commaSeparateNumber(Math.floor(costPerPax)) + " * " + totalWeeklySeats);
+    $('#airplaneModelDetails #cpp_with_fuel').text("$" + commaSeparateNumber(Math.floor(oilAdjustedCostPerPax)) + " (oil @$" + formatFuelPriceLabel(fuelPrice) + "/bbl)");
+    $('#airplaneModelDetails #cps').text(staffTotal > 0 ? ("$" + commaSeparateNumber(Math.floor(cost / staffTotal)) + " * " + staffTotal) : "-");
 }
 
 $("#airplaneModelDetails #speed").parent().after(`
@@ -2617,7 +2962,7 @@ $("#airplaneModelDetails #speed").parent().after(`
 </div>
 <div class="table-row">
     <div class="label">
-        <h5>Depreciation (wip):</h5>
+        <h5>Depreciation:</h5>
     </div>
     <div class="value" id="depreciation"></div>
 </div>
@@ -2629,7 +2974,7 @@ $("#airplaneModelDetails #speed").parent().after(`
 </div>
 <div class="table-row">
     <div class="label">
-        <h5>Maintenance (wip):</h5>
+        <h5>Maintenance:</h5>
     </div>
     <div class="value" id="maintenance"></div>
 </div>
@@ -2641,7 +2986,7 @@ $("#airplaneModelDetails #speed").parent().after(`
 </div>
 <div class="table-row">
     <div class="label">
-        <h5>Cost + fuel cost per PAX:</h5>
+        <h5>Cost/PAX (oil-adj):</h5>
     </div>
     <div class="value" id="cpp_with_fuel"></div>
 </div>
@@ -2657,91 +3002,6 @@ $("#airplaneModelDetails #speed").parent().after(`
 
 (function() {
     'use strict';
-
-    const modifierBrackets = [
-        [200, 0.25],
-        [800, 0.125],
-        [1000, 0.1],
-        [Number.MAX_SAFE_INTEGER, 0.05]
-    ];
-
-    const FlightType = Object.freeze({
-        DOMESTIC: 'Domestic',
-        SHORT_HAUL_INTERNATIONAL: 'Short-haul International',
-        MEDIUM_HAUL_INTERNATIONAL: 'Medium-haul International',
-        LONG_HAUL_INTERNATIONAL: 'Long-haul International',
-        SHORT_HAUL_INTERCONTINENTAL: 'Short-haul Intercontinental',
-        MEDIUM_HAUL_INTERCONTINENTAL: 'Medium-haul Intercontinental',
-        LONG_HAUL_INTERCONTINENTAL: 'Long-haul Intercontinental',
-        ULTRA_LONG_HAUL_INTERCONTINENTAL: 'Ultra Long-Haul Intercontinental',
-    });
-
-    const INTERNATIONAL_PRICE_MULTIPLIER = 1.05;
-    const INTERCONTINENTAL_PRICE_MULTIPLIER = 1.1;
-
-    const LinkClass = Object.freeze({
-        ECONOMY: { priceMultiplier: 1 },
-        BUSINESS: { priceMultiplier: 3 },
-        FIRST: { priceMultiplier: 9 }
-    });
-
-    function computeStandardPriceJS(distance, flightTypeString, linkClassKey) {
-        let remainDistance = distance;
-        let price = 100.0;
-
-        let currentFlightTypeKey = null;
-        for (const key in FlightType) {
-            if (FlightType[key] === flightTypeString) {
-                currentFlightTypeKey = key;
-                break;
-            }
-        }
-
-        if (!currentFlightTypeKey) {
-            console.error(`computeStandardPriceJS: Unknown flightTypeString: ${flightTypeString}. This might lead to incorrect price calculation.`);
-        }
-
-        for (const priceBracket of modifierBrackets) {
-            if (remainDistance <= 0) {
-                break;
-            }
-            if (priceBracket[0] >= remainDistance) {
-                price += remainDistance * priceBracket[1];
-            } else {
-                price += priceBracket[0] * priceBracket[1];
-            }
-            remainDistance -= priceBracket[0];
-        }
-
-        let priceAfterFlightType = price;
-        switch (currentFlightTypeKey) {
-            case 'SHORT_HAUL_INTERNATIONAL':
-            case 'MEDIUM_HAUL_INTERNATIONAL':
-            case 'LONG_HAUL_INTERNATIONAL':
-                priceAfterFlightType = price * INTERNATIONAL_PRICE_MULTIPLIER;
-                break;
-            case 'SHORT_HAUL_INTERCONTINENTAL':
-            case 'MEDIUM_HAUL_INTERCONTINENTAL':
-            case 'LONG_HAUL_INTERCONTINENTAL':
-            case 'ULTRA_LONG_HAUL_INTERCONTINENTAL':
-                priceAfterFlightType = price * INTERCONTINENTAL_PRICE_MULTIPLIER;
-                break;
-            default:
-                break;
-        }
-
-        const linkClassObj = LinkClass[linkClassKey];
-        if (linkClassObj && typeof linkClassObj.priceMultiplier === 'number') {
-            price = priceAfterFlightType * linkClassObj.priceMultiplier;
-        } else {
-            console.error(`computeStandardPriceJS: Invalid linkClassKey '${linkClassKey}' or missing priceMultiplier.`);
-            price = priceAfterFlightType;
-        }
-
-        let finalPrice = Math.floor(price * 1.5);
-
-        return finalPrice;
-    }
 
     unsafeWindow.researchFlight = async function researchFlight(fromAirportId, toAirportId) {
         if (fromAirportId && toAirportId) {
@@ -2793,8 +3053,6 @@ $("#airplaneModelDetails #speed").parent().after(`
             const usedModels = [];
 
             $.each(result.links, function(index, link) {
-                const model = loadedModelsById[link.modelId];
-
                 const defaultPriceEconomy = computeStandardPriceJS(result.distance, result.flightType, 'ECONOMY');
                 const defaultPriceBusiness = computeStandardPriceJS(result.distance, result.flightType, 'BUSINESS');
                 const defaultPriceFirst = computeStandardPriceJS(result.distance, result.flightType, 'FIRST');
@@ -2810,7 +3068,7 @@ $("#airplaneModelDetails #speed").parent().after(`
                 let actualPriceFirst = pricesArray[2];
 
                 let percentageString = "";
-                if (pricesArray.length === 3 && actualPriceEconomy !== null && actualPriceBusiness !== null && actualPriceFirst !== null &&
+                if (pricesArray.length === 3 && Number.isFinite(actualPriceEconomy) && Number.isFinite(actualPriceBusiness) && Number.isFinite(actualPriceFirst) &&
                     defaultPriceEconomy > 0 && defaultPriceBusiness > 0 && defaultPriceFirst > 0) {
 
                     const percEconomy = ((actualPriceEconomy / defaultPriceEconomy) * 100).toFixed(0) + '%';
@@ -2852,8 +3110,7 @@ $("#airplaneModelDetails #speed").parent().after(`
                 if (model.range >= distance && model.runwayRequirement <= minRunway) {
                     if (selectedModelId === null) selectedModelId = model.id;
                     let flightDuration = calcFlightTime(model, distance);
-                    let maxFlightMinutes = 4 * 24 * 60;
-                    let frequency = Math.floor(maxFlightMinutes / ((flightDuration + model.turnaroundTime) * 2));
+                    let frequency = Math.floor(MAX_FLIGHT_MINUTES / ((flightDuration + model.turnaroundTime) * 2));
                     var $option = $("<option></option>").attr("value", model.id).text(model.name + " (" + frequency + ")");
                     if(model.used) $option.addClass("highlight-text");
                     $select.append($option);
@@ -2869,7 +3126,22 @@ $("#airplaneModelDetails #speed").parent().after(`
 
 function _genericUpdateModelInfo(modelId, routeInfo, containerSelector, serviceLevel) {
     let model = loadedModelsById[modelId];
+    if (!model || !routeInfo || !routeInfo.fromAirport || !routeInfo.toAirport) {
+        return;
+    }
     let $container = $(containerSelector);
+
+    const currentAirline = getActiveAirline();
+    if (
+        currentAirline &&
+        currentAirline.id &&
+        cachedMaintenanceFactorState.airlineId !== currentAirline.id &&
+        !cachedMaintenanceFactorState.promise
+    ) {
+        getMaintenanceFactor(currentAirline.id).then(() => {
+            _genericUpdateModelInfo(modelId, routeInfo, containerSelector, serviceLevel);
+        });
+    }
 
     $container.find('.selectedModel').val(modelId);
     $container.find('#modelName').text(model.name);
@@ -2886,55 +3158,38 @@ function _genericUpdateModelInfo(modelId, routeInfo, containerSelector, serviceL
         <div class="table-row"><div class="label">&#8205;</div></div>
         <div class="table-row"><div class="label"><h5>-- Costs --</h5></div></div>`;
 
-    // Cost calculations
-    let plane_category = _getPlaneCategoryFor(model);
-    let airportFrom = routeInfo.fromAirport;
-    let airportTo = routeInfo.toAirport;
+    // Cost calculations using verified game formulas
+    const duration = calcFlightTime(model, routeInfo.distance);
+    const frequency = Math.floor(MAX_FLIGHT_MINUTES / ((duration + model.turnaroundTime) * 2));
+    const flightTime = frequency * 2 * (duration + model.turnaroundTime);
+    const planeUtilisation = flightTime / MAX_FLIGHT_MINUTES;
+    const totalWeeklySeats = model.capacity * frequency;
 
-    let baseSlotFee = 0;
-    [airportFrom, airportTo].forEach(ap => {
-        switch (ap.size) {
-            case 1: case 2: baseSlotFee += 50; break;
-            case 3: baseSlotFee += 80; break;
-            case 4: baseSlotFee += 150; break;
-            case 5: baseSlotFee += 250; break;
-            case 6: baseSlotFee += 350; break;
-            default: baseSlotFee += 500; break;
-        }
-    });
+    const maintenanceQuality = getActiveAirlineMaintenanceQuality();
+    const maintenanceFactor = getCachedMaintenanceFactorSync();
 
-    let serviceLevelCost = 1;
-    switch (serviceLevel) { case 2: serviceLevelCost = 4; break; case 3: serviceLevelCost = 8; break; case 4: serviceLevelCost = 13; break; case 5: serviceLevelCost = 20; break; }
+    const depreciationRate = computeWeeklyDepreciation(model, planeUtilisation, 1.0);
+    const maintenance = computeWeeklyMaintenance(model, 1.0, maintenanceQuality, maintenanceFactor);
+    const fuelCost = computeFuelCost(model.fuelBurn, routeInfo.distance, frequency, 1.0);
+    const crewCost = computeCrewCost(duration, totalWeeklySeats);
+    const airportFees = computeAirportFeesPerFlight(model, routeInfo.fromAirport, routeInfo.toAirport, activeAirline) * frequency;
+    const servicesCost = computeInflightCost(duration, totalWeeklySeats, serviceLevel);
 
-    let duration = calcFlightTime(model, routeInfo.distance);
-    let durationInHour = duration / 60;
-    let maxFlightMinutes = 4 * 24 * 60;
-    let frequency = Math.floor(maxFlightMinutes / ((duration + model.turnaroundTime) * 2));
-
-    let flightTime = frequency * 2 * (duration + model.turnaroundTime);
-    let planeUtilisation = flightTime / maxFlightMinutes;
-    let utilisation = planeUtilisation; // Simplified for this context
-
-    let depreciationRate = Math.floor(model.price * (100 / (model.lifespan * 3) * (1 + 2 * planeUtilisation) / 100) * utilisation);
-    let maintenance = model.capacity * 100 * utilisation;
-    let fuelCost = computeFuelCost(model.fuelBurn, routeInfo.distance, frequency);
-    let crewCost = model.capacity * durationInHour * 12 * frequency;
-    let airportFees = (baseSlotFee * plane_category + (Math.min(3, airportTo.size) + Math.min(3, airportFrom.size)) * model.capacity) * frequency;
-    let servicesCost = (20 + serviceLevelCost * durationInHour) * model.capacity * 2 * frequency;
-    let totalCost = fuelCost + crewCost + airportFees + depreciationRate + servicesCost + maintenance;
-    let costPerPax = totalCost / (model.capacity * frequency);
-    let fuelPrice = getFuelPriceInputValue();
-    let costPlusFuelPerPax = getCostPlusFuelPerPax(costPerPax, model.fuelBurn, model.capacity, fuelPrice);
+    const nonFuelCost = crewCost + airportFees + depreciationRate + servicesCost + maintenance;
+    const totalCost = fuelCost + nonFuelCost;
+    const costPerPax = totalWeeklySeats > 0 ? (totalCost / totalWeeklySeats) : 0;
+    const fuelPrice = getFuelPriceInputValue();
+    const oilAdjustedCostPerPax = getOilAdjustedCostPerPax(nonFuelCost, fuelCost, totalWeeklySeats, fuelPrice);
 
     detailsHtml += `
         <div class="table-row"><div class="label"><h5>Fuel cost:</h5></div><div class="value" id="FCPF">$${commaSeparateNumber(Math.floor(fuelCost))}</div></div>
         <div class="table-row"><div class="label"><h5>Crew cost:</h5></div><div class="value" id="CCPF">$${commaSeparateNumber(Math.floor(crewCost))}</div></div>
         <div class="table-row"><div class="label"><h5>Airport fees:</h5></div><div class="value" id="AFPF">$${commaSeparateNumber(airportFees)}</div></div>
-        <div class="table-row"><div class="label"><h5>Depreciation (wip):</h5></div><div class="value" id="depreciation">$${commaSeparateNumber(Math.floor(depreciationRate))}</div></div>
+        <div class="table-row"><div class="label"><h5>Depreciation:</h5></div><div class="value" id="depreciation">$${commaSeparateNumber(Math.floor(depreciationRate))}</div></div>
         <div class="table-row"><div class="label"><h5>Service supplies:</h5></div><div class="value" id="SSPF">$${commaSeparateNumber(Math.floor(servicesCost))}</div></div>
-        <div class="table-row"><div class="label"><h5>Maintenance (wip):</h5></div><div class="value" id="maintenance">$${commaSeparateNumber(Math.floor(maintenance))}</div></div>
+        <div class="table-row"><div class="label"><h5>Maintenance:</h5></div><div class="value" id="maintenance">$${commaSeparateNumber(Math.floor(maintenance))}</div></div>
         <div class="table-row"><div class="label"><h5>Cost per PAX:</h5></div><div class="value" id="cpp">$${commaSeparateNumber(Math.floor(costPerPax))}</div></div>
-        <div class="table-row"><div class="label"><h5>Cost + fuel cost per PAX:</h5></div><div class="value" id="cpp_with_fuel">$${commaSeparateNumber(Math.floor(costPlusFuelPerPax))} (fuel @$${formatFuelPriceLabel(fuelPrice)})</div></div>
+        <div class="table-row"><div class="label"><h5>Cost/PAX (oil-adj):</h5></div><div class="value" id="cpp_with_fuel">$${commaSeparateNumber(Math.floor(oilAdjustedCostPerPax))} (oil @$${formatFuelPriceLabel(fuelPrice)}/bbl)</div></div>
         <div class="table-row"><div class="label">&#8205;</div></div>`;
 
     $container.find('#cpp-costs-container').html(detailsHtml);
