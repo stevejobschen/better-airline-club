@@ -25,13 +25,20 @@ Main enhancement userscript (`[BETA] BAC with H/T/D/T`). Key features:
 - **Visual / Performance Tweaks**:
   - Optional solid background replacement (`REMOVE_MOVING_BACKGROUND = true`) and wider main/side panel proportions.
 
+### `smart_pricing.user.js`
+Standalone Tampermonkey/Violentmonkey userscript (`BAC Smart Pricing & What-If Simulator`, works standalone or alongside `Better Airline Club.user.js`) that adds an interactive pricing optimizer and what-if profit simulator inside **Plan Link / Edit Link**:
+- **Inline `% of Standard Price` & Expected Quality**: Displays live `% of std` beside Economy/Business/First price inputs and fetches exact airport `expectedQuality` (`Y/J/F`).
+- **Multi-Signal Optimal Price Estimator**: Combines exact `FlightPreference.scala` perceived-cost equations, rival perceived-cost parity (`otherLinks`), `link-composition` passenger preference weights, and up to 52 weeks of `link-consumptions` history (anchoring to observed sold seats, detecting `100% LF` censoring with safe `+5%..+10%` probes, and fitting log-log price elasticity when 2+ uncensored price regimes exist).
+- **Interactive What-If Cost & Service Simulator**: Live weekly revenue, total cost delta, net profit, satisfaction, loyalist efficiency, and exact **Breakeven Load Factor** as you test any ticket price, **Service Star Level (`1★–5★`)**, **Test Oil `$/bbl`**, **Cost Δ `$/wk`**, or **Cost Δ `$/pax`**.
+- **One-Click Actions**: Apply Recommended (Safe Probe), Apply Full Optimal, Match Rival Parity, per-class Apply, or Reset Current.
+
 ### `instant_negotiations.js`
 Standalone userscript that overrides `window.negotiationAnimation` so route negotiation sessions resolve immediately (1 ms interval instead of 750 ms).
 
 ## Installation
 
 1. Install [Tampermonkey](https://www.tampermonkey.net/) or [Violentmonkey](https://violentmonkey.github.io/).
-2. Open the raw file URL for `Better Airline Club.user.js` (and optionally `instant_negotiations.js`) in your browser to install.
+2. Open the raw file URL for `Better Airline Club.user.js` (and optionally `smart_pricing.user.js` and `instant_negotiations.js`) in your browser to install.
 
 ## Configuration
 
