@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BAC Smart Pricing & What-If Simulator
 // @namespace    http://tampermonkey.net/
-// @version      1.0.0
+// @version      1.1.0
 // @description  Game-accurate Optimal Price Estimator & What-If Profit/Cost Simulator for Airline Club Plan/Edit Link
 // @author       stevejobschen
 // @match        https://*.airline-club.com/*
@@ -734,19 +734,81 @@
     }
 
     // =========================================================================
+    // Stochastic Capped-Demand Helpers (Normal CDF / PDF & E[min(D, C)])
+    // =========================================================================
+
+    function normalPdf(z) {
+        return Math.exp(-0.5 * z * z) / Math.sqrt(2 * Math.PI);
+    }
+
+    // Abramowitz & Stegun 7.1.26 approximation (error < 1.5e-7)
+    function normalCdf(z) {
+        const sign = z < 0 ? -1 : 1;
+        const x = Math.abs(z) / Math.sqrt(2);
+        const t = 1 / (1 + 0.3275911 * x);
+        const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x);
+        return 0.5 * (1 + sign * y);
+    }
+
+    /**
+     * Exact expected sold seats E[min(D, C)] when weekly demand D ~ N(mean, (sigmaRel * mean)^2)
+     * is capped by seat capacity C. Captures real Airline Club sawtooth dips when demand hovers near capacity.
+     */
+    function expectedCappedDemand(meanDemand, capacity, sigmaRel = 0.08) {
+        if (!capacity || capacity <= 0 || !meanDemand || meanDemand <= 0) {
+            return 0;
+        }
+        const sr = clamp(Number.isFinite(sigmaRel) ? sigmaRel : 0.08, 0.01, 0.35);
+        const sigma = meanDemand * sr;
+        if (sigma <= 1e-6) {
+            return Math.min(meanDemand, capacity);
+        }
+        const z = (capacity - meanDemand) / sigma;
+        const expected = meanDemand * normalCdf(z) + capacity * (1 - normalCdf(z)) - sigma * normalPdf(z);
+        return clamp(expected, 0, capacity);
+    }
+
+    /**
+     * Inverts E[min(D, C)] = observedAvgSold to recover underlying unconstrained mean demand mu.
+     */
+    function invertCappedDemand(observedAvgSold, capacity, sigmaRel = 0.08) {
+        if (!capacity || capacity <= 0 || !observedAvgSold || observedAvgSold <= 0) {
+            return 0;
+        }
+        const target = clamp(observedAvgSold, 0, capacity * 0.996);
+        let lo = target * 0.5;
+        let hi = capacity * 2.5;
+        for (let i = 0; i < 28; i++) {
+            const mid = 0.5 * (lo + hi);
+            if (expectedCappedDemand(mid, capacity, sigmaRel) < target) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        return 0.5 * (lo + hi);
+    }
+
+    // =========================================================================
     // Historical Elasticity & Price Change Analyzer
     // =========================================================================
 
     function analyzeClassHistory(historyList, linkClassKey) {
+        const emptyResult = {
+            points: [],
+            regimes: [],
+            latest: null,
+            currentRegime: null,
+            overallAvgLf: null,
+            sigmaRel: 0.08,
+            lastPriceChange: null,
+            fittedElasticity: null,
+            empiricalUpperPriceBound: null,
+            historicalBest: null,
+        };
+
         if (!Array.isArray(historyList) || historyList.length === 0) {
-            return {
-                points: [],
-                regimes: [],
-                latest: null,
-                lastPriceChange: null,
-                fittedElasticity: null,
-                historicalBest: null,
-            };
+            return emptyResult;
         }
 
         // Sort oldest -> newest by cycle
@@ -756,48 +818,46 @@
             .sort((a, b) => (a.cycle || 0) - (b.cycle || 0));
 
         if (valid.length === 0) {
-            return {
-                points: [],
-                regimes: [],
-                latest: null,
-                lastPriceChange: null,
-                fittedElasticity: null,
-                historicalBest: null,
-            };
+            return emptyResult;
         }
 
         const points = valid.map(h => {
             const cap = h.capacity[linkClassKey];
+            const cancelled = (h.cancelledSeats && Number.isFinite(h.cancelledSeats[linkClassKey]))
+                ? Math.max(0, h.cancelledSeats[linkClassKey])
+                : 0;
+            const effectiveCap = Math.max(0, cap - cancelled);
             const sold = (h.soldSeats && Number.isFinite(h.soldSeats[linkClassKey])) ? h.soldSeats[linkClassKey] : 0;
             const price = h.price[linkClassKey];
-            const lf = cap > 0 ? sold / cap : 0;
+            const majorCancellation = effectiveCap < cap * 0.5;
+            const lf = effectiveCap > 0 ? clamp(sold / effectiveCap, 0, 1) : 0;
+            const normalizedSold = lf * cap;
             return {
                 cycle: h.cycle,
                 price,
                 quality: Number.isFinite(h.quality) ? h.quality : 0,
                 capacity: cap,
+                cancelled,
+                effectiveCap,
+                majorCancellation,
                 sold,
+                normalizedSold,
                 lf,
-                censored: lf >= 0.98,
-                revenue: price * sold,
+                censored: lf >= 0.99,
+                revenue: price * normalizedSold,
+                rawRevenue: price * sold,
                 totalProfit: Number.isFinite(h.profit) ? h.profit : 0,
                 satisfaction: Number.isFinite(h.satisfaction) ? h.satisfaction : 0,
             };
         });
 
-        // Collapse consecutive identical-price cycles into regimes
+        // Collapse consecutive identical-price, identical-capacity cycles into regimes
         const regimes = [];
         for (const pt of points) {
             const prev = regimes[regimes.length - 1];
             if (prev && prev.price === pt.price && prev.capacity === pt.capacity) {
                 prev.cycles.push(pt);
                 prev.endCycle = pt.cycle;
-                prev.avgSold = prev.cycles.reduce((s, x) => s + x.sold, 0) / prev.cycles.length;
-                prev.avgLf = prev.cycles.reduce((s, x) => s + x.lf, 0) / prev.cycles.length;
-                prev.avgRevenue = prev.cycles.reduce((s, x) => s + x.revenue, 0) / prev.cycles.length;
-                prev.avgProfit = prev.cycles.reduce((s, x) => s + x.totalProfit, 0) / prev.cycles.length;
-                prev.avgQuality = prev.cycles.reduce((s, x) => s + x.quality, 0) / prev.cycles.length;
-                prev.censored = prev.avgLf >= 0.98;
             } else {
                 regimes.push({
                     price: pt.price,
@@ -805,49 +865,86 @@
                     startCycle: pt.cycle,
                     endCycle: pt.cycle,
                     cycles: [pt],
-                    avgSold: pt.sold,
-                    avgLf: pt.lf,
-                    avgRevenue: pt.revenue,
-                    avgProfit: pt.totalProfit,
-                    avgQuality: pt.quality,
-                    censored: pt.censored,
                 });
             }
         }
 
+        // Compute multi-week regime statistics (excluding major cancellation weeks when clean weeks exist)
+        for (const r of regimes) {
+            const cleanCycles = r.cycles.filter(x => !x.majorCancellation);
+            const used = cleanCycles.length > 0 ? cleanCycles : r.cycles;
+            // For long-running regimes, focus on the most recent 16 clean weeks so old world states don't dominate
+            const recentUsed = used.slice(-16);
+            const n = recentUsed.length;
+            r.weekCount = n;
+            r.avgSold = recentUsed.reduce((s, x) => s + x.normalizedSold, 0) / n;
+            r.avgLf = recentUsed.reduce((s, x) => s + x.lf, 0) / n;
+            r.avgRevenue = recentUsed.reduce((s, x) => s + x.revenue, 0) / n;
+            r.avgProfit = recentUsed.reduce((s, x) => s + x.totalProfit, 0) / n;
+            r.avgQuality = recentUsed.reduce((s, x) => s + x.quality, 0) / n;
+            r.fullWeeksRatio = recentUsed.filter(x => x.lf >= 0.99).length / n;
+            const variance = recentUsed.reduce((s, x) => s + Math.pow(x.lf - r.avgLf, 2), 0) / Math.max(1, n);
+            r.lfStd = Math.sqrt(variance);
+            // Truly censored ONLY when nearly every week hits 99-100% AND multi-week average >= 98.5%
+            r.censored = r.avgLf >= 0.985 && r.fullWeeksRatio >= 0.80;
+        }
+
         const latest = points[points.length - 1];
+        const currentRegime = regimes[regimes.length - 1];
+
+        // Overall recent average LF & volatility (useful when current regime only has 1-2 cycles after a fresh price change)
+        const cleanAll = points.filter(x => !x.majorCancellation);
+        const recentWindow = (cleanAll.length > 0 ? cleanAll : points).slice(-16);
+        const overallAvgLf = recentWindow.reduce((s, x) => s + x.lf, 0) / recentWindow.length;
+        const overallVar = recentWindow.reduce((s, x) => s + Math.pow(x.lf - overallAvgLf, 2), 0) / Math.max(1, recentWindow.length);
+        const observedLfStd = currentRegime.weekCount >= 4 ? currentRegime.lfStd : Math.max(currentRegime.lfStd, Math.sqrt(overallVar));
+        // Uncensored demand volatility is slightly wider than capped LF std; default 8% if no variance observed
+        const sigmaRel = clamp(observedLfStd > 0.01 ? observedLfStd * 1.35 : 0.08, 0.04, 0.18);
+
+        // If current regime has only 1-2 weeks and hit 100%, check whether recent history before it was also full;
+        // if recent avg LF was < 96% at nearly the same price, do not falsely treat 1 lucky week as permanently censored.
+        if (currentRegime.weekCount <= 2 && currentRegime.censored && regimes.length >= 2) {
+            const prevReg = regimes[regimes.length - 2];
+            const nearSamePrice = Math.abs(currentRegime.price - prevReg.price) / Math.max(1, prevReg.price) <= 0.03;
+            if (nearSamePrice && prevReg.avgLf < 0.96) {
+                currentRegime.censored = false;
+                // Blend 1-week current LF with prior regime to avoid single-week noise bias while honoring direction
+                currentRegime.effectiveAvgLf = clamp(currentRegime.avgLf * 0.55 + prevReg.avgLf * 0.45, 0, 0.99);
+            }
+        }
+        if (!Number.isFinite(currentRegime.effectiveAvgLf)) {
+            currentRegime.effectiveAvgLf = currentRegime.avgLf;
+        }
 
         let lastPriceChange = null;
         if (regimes.length >= 2) {
-            const currReg = regimes[regimes.length - 1];
             const prevReg = regimes[regimes.length - 2];
-            if (currReg.price !== prevReg.price) {
+            if (currentRegime.price !== prevReg.price) {
                 lastPriceChange = {
-                    cycle: currReg.startCycle,
+                    cycle: currentRegime.startCycle,
                     oldPrice: prevReg.price,
-                    newPrice: currReg.price,
-                    priceDeltaPct: (currReg.price - prevReg.price) / Math.max(1, prevReg.price),
+                    newPrice: currentRegime.price,
+                    priceDeltaPct: (currentRegime.price - prevReg.price) / Math.max(1, prevReg.price),
                     oldLf: prevReg.avgLf,
-                    newLf: currReg.avgLf,
-                    revenueDelta: currReg.avgRevenue - prevReg.avgRevenue,
-                    profitDelta: currReg.avgProfit - prevReg.avgProfit,
+                    newLf: currentRegime.avgLf,
+                    revenueDelta: currentRegime.avgRevenue - prevReg.avgRevenue,
+                    profitDelta: currentRegime.avgProfit - prevReg.avgProfit,
                 };
             }
         }
 
-        // Fit log-log price elasticity on uncensored regimes (d ln(sold) / d ln(price))
-        // Weighted toward more recent regimes
-        const uncensored = regimes.filter(r => !r.censored && r.avgSold > 0 && r.price > 0);
-        const distinctPrices = new Set(uncensored.map(r => r.price));
+        // Fit log-log price elasticity on uncensored regimes (d ln(avgLf) / d ln(price))
+        const uncensored = regimes.filter(r => !r.censored && r.avgLf > 0 && r.price > 0);
+        const distinctUncensoredPrices = new Set(uncensored.map(r => r.price));
         let fittedElasticity = null;
 
-        if (distinctPrices.size >= 2) {
+        if (distinctUncensoredPrices.size >= 2) {
             let sumW = 0;
             let meanX = 0;
             let meanY = 0;
             const samples = uncensored.map((r, idx) => {
-                const w = 1 + (idx / Math.max(1, uncensored.length)) * 2;
-                return { x: Math.log(r.price), y: Math.log(r.avgSold), w };
+                const w = (1 + (idx / Math.max(1, uncensored.length)) * 2) * Math.min(4, Math.sqrt(r.weekCount));
+                return { x: Math.log(r.price), y: Math.log(r.avgLf), w };
             });
             for (const s of samples) {
                 sumW += s.w;
@@ -866,9 +963,49 @@
 
             if (varX > 1e-6) {
                 const rawElasticity = covXY / varX;
-                // Only accept economically meaningful negative elasticity, clamped to realistic bounds
                 if (rawElasticity < -0.15) {
-                    fittedElasticity = clamp(rawElasticity, -6.5, -0.35);
+                    fittedElasticity = clamp(rawElasticity, -8.0, -0.35);
+                }
+            }
+        }
+
+        // Fallback pairwise elasticity when 1 regime is censored & an adjacent higher-priced regime is uncensored
+        // (e.g. $1259 -> 100% LF vs $1269 -> 92% LF gives a strict conservative elasticity signal!)
+        if (fittedElasticity === null && regimes.length >= 2) {
+            const pairElasticities = [];
+            for (let i = 1; i < regimes.length; i++) {
+                const a = regimes[i - 1];
+                const b = regimes[i];
+                if (a.price === b.price || Math.abs(a.avgQuality - b.avgQuality) > 8) {
+                    continue;
+                }
+                const low = a.price < b.price ? a : b;
+                const high = a.price < b.price ? b : a;
+                if (!high.censored && high.avgLf > 0 && low.avgLf > high.avgLf + 0.015) {
+                    const el = Math.log(high.avgLf / low.avgLf) / Math.log(high.price / low.price);
+                    if (Number.isFinite(el) && el < -0.25) {
+                        pairElasticities.push(clamp(el, -8.0, -0.35));
+                    }
+                }
+            }
+            if (pairElasticities.length > 0) {
+                fittedElasticity = pairElasticities[pairElasticities.length - 1];
+            }
+        }
+
+        // Empirical failed-hike ceiling: if a higher price was ALREADY tested at same capacity & similar quality
+        // and earned strictly lower revenue (or lower total profit when only this class moved), record it!
+        let empiricalUpperPriceBound = null;
+        for (const r of regimes) {
+            if (
+                r.price > currentRegime.price &&
+                r.capacity === currentRegime.capacity &&
+                Math.abs(r.avgQuality - currentRegime.avgQuality) <= 6 &&
+                !r.censored &&
+                r.avgRevenue < currentRegime.avgRevenue * 0.995
+            ) {
+                if (empiricalUpperPriceBound === null || r.price < empiricalUpperPriceBound) {
+                    empiricalUpperPriceBound = r.price;
                 }
             }
         }
@@ -885,8 +1022,12 @@
             points,
             regimes,
             latest,
+            currentRegime,
+            overallAvgLf,
+            sigmaRel,
             lastPriceChange,
             fittedElasticity,
+            empiricalUpperPriceBound,
             historicalBest,
         };
     }
@@ -903,7 +1044,8 @@
 
     /**
      * Computes structural (game-engine) demand capture factor in [0, 1] at a given (price, computedQuality)
-     * across passenger archetypes, affordability ceiling, and active rivals.
+     * across passenger archetypes, affordability ceiling, direct rivals, cross-class downgrade substitutes,
+     * and optional implicit connecting-network competition.
      */
     function computeStructuralCaptureFactor({
         price,
@@ -920,6 +1062,8 @@
         weights,
         rivals,
         directDemandForClass,
+        virtualRivalPerceivedCost = null,
+        downgradeAlternativePrices = null,
     }) {
         const affordableCost = standardPrice * LINK_COST_TOLERANCE_FACTOR * incomeFactor;
         const ourParams = {
@@ -950,14 +1094,15 @@
             const sigma = Math.max(1, standardPrice * (pref.noiseSpread * 0.55));
             const affordProb = logistic((affordableCost - ourCost.meanPerceived) / sigma);
 
-            // 2. Competitive share against active rivals with capacity in this class
-            let share = 1.0;
-            if (Array.isArray(rivals) && rivals.length > 0) {
-                const temp = Math.max(1, standardPrice * 0.085); // matches ~15% noise crossover width
-                const ourExp = Math.exp(-ourCost.meanPerceived / temp);
-                let rivalExpSum = 0;
-                let rivalFreeCapacity = 0;
+            // 2. Competitive share against direct rivals + cross-class downgrades + implicit connecting network
+            const temp = Math.max(1, standardPrice * 0.085); // matches ~15% noise crossover width
+            const ourExp = Math.exp(-ourCost.meanPerceived / temp);
+            let rivalExpSum = 0;
+            let rivalFreeCapacity = 0;
+            let hasDirectRivals = false;
 
+            if (Array.isArray(rivals) && rivals.length > 0) {
+                hasDirectRivals = true;
                 for (const rival of rivals) {
                     const rCost = computePerceivedCostForPref({
                         price: rival.price,
@@ -978,11 +1123,37 @@
                     rivalExpSum += Math.exp(-rCost.meanPerceived / temp) * rivalWeight;
                     rivalFreeCapacity += Math.max(0, rival.capacity - rival.soldSeats);
                 }
+            }
 
+            // Cross-class downgrade alternatives on our own link (FlightPreference.scala:157-165):
+            // e.g. First (level 3) can downgrade to Business at price_J * 3.6, Business (level 2) to Economy at price_Y * 3.6
+            if (Array.isArray(downgradeAlternativePrices) && downgradeAlternativePrices.length > 0) {
+                for (const altEffPrice of downgradeAlternativePrices) {
+                    if (!Number.isFinite(altEffPrice) || altEffPrice <= 0) {
+                        continue;
+                    }
+                    const altCost = computePerceivedCostForPref({
+                        ...ourParams,
+                        price: altEffPrice,
+                    }, pref);
+                    rivalExpSum += Math.exp(-altCost.meanPerceived / temp) * 0.85;
+                }
+            }
+
+            // Implicit 1-stop / 2-stop connecting-network alternative when no direct non-stop rival is listed
+            if (Number.isFinite(virtualRivalPerceivedCost) && virtualRivalPerceivedCost > 0) {
+                const netTemp = Math.max(1, virtualRivalPerceivedCost * 0.11);
+                const scaledExp = Math.exp(-(ourCost.meanPerceived - virtualRivalPerceivedCost) / netTemp);
+                // Convert virtual rival into equivalent rivalExpSum contribution relative to ourExp
+                rivalExpSum += ourExp / Math.max(1e-6, scaledExp);
+            }
+
+            let share = 1.0;
+            if (rivalExpSum > 0) {
                 share = ourExp / (ourExp + rivalExpSum);
 
-                // If total route demand exceeds rivals' spare capacity, spillover lifts our floor share
-                if (directDemandForClass > 0 && rivalFreeCapacity < directDemandForClass * 0.5) {
+                // If direct rivals exist and are nearly full, spillover lifts our floor share
+                if (hasDirectRivals && directDemandForClass > 0 && rivalFreeCapacity < directDemandForClass * 0.5) {
                     const spillLift = clamp(1 - (rivalFreeCapacity / Math.max(1, directDemandForClass)), 0, 0.55);
                     share = share + (1 - share) * spillLift * 0.5;
                 }
@@ -1005,9 +1176,9 @@
 
     /**
      * Builds a calibrated demand predictor for a single class (Y/J/F) combining:
-     * 1. Structural perceived-cost + affordability + competition model
-     * 2. Real-world anchor to latest observed sold seats (captures hidden transit + loyalty)
-     * 3. Fitted historical price elasticity when 2+ uncensored price regimes exist
+     * 1. Multi-week regime anchoring with E[min(D, C)] capped-demand volatility inversion
+     * 2. Structural perceived-cost + affordability + direct rivals + cross-class downgrade + implicit network competition
+     * 3. Fitted historical price elasticity & empirical failed-hike ceiling
      */
     function buildClassDemandModel(classContext) {
         const {
@@ -1027,7 +1198,61 @@
             weights,
             rivals,
             history,
+            siblingPrices = null,
+            siblingCapacity = null,
         } = classContext;
+
+        // Build cross-class downgrade effective prices per FlightPreference.scala:157-165:
+        // effPrice = lowerPrice / lowerClass.priceMultiplier * prefClass.priceMultiplier * (1 + (prefLevel - lowerLevel) * 0.2)
+        const downgradeAlternativePrices = [];
+        if (siblingPrices && siblingCapacity) {
+            if (linkClassKey === 'business' && (siblingCapacity.economy || 0) > 0 && (siblingPrices.economy || 0) > 0) {
+                downgradeAlternativePrices.push(siblingPrices.economy * 3 * 1.2); // 3.6 * P_Y
+            } else if (linkClassKey === 'first') {
+                if ((siblingCapacity.business || 0) > 0 && (siblingPrices.business || 0) > 0) {
+                    downgradeAlternativePrices.push((siblingPrices.business / 3) * 9 * 1.2); // 3.6 * P_J
+                }
+                if ((siblingCapacity.economy || 0) > 0 && (siblingPrices.economy || 0) > 0) {
+                    downgradeAlternativePrices.push(siblingPrices.economy * 9 * 1.4); // 12.6 * P_Y
+                }
+            }
+        }
+
+        const currentRegime = (history && history.currentRegime) || null;
+        const sigmaRel = (history && Number.isFinite(history.sigmaRel)) ? history.sigmaRel : 0.08;
+        const hasDirectRivals = Array.isArray(rivals) && rivals.length > 0;
+        const affordableCost = standardPrice * LINK_COST_TOLERANCE_FACTOR * incomeFactor;
+
+        // Calibrate implicit 1-stop connecting-network perceived cost when there are no direct non-stop rivals:
+        // If an uncensored class is already missing seats at P_obs (e.g. First at 50% std with 96% avg LF,
+        // or Eco at 88% std with 93% avg LF), the wider connecting network is actively competing near P_obs.
+        let virtualRivalPerceivedCost = null;
+        if (!hasDirectRivals) {
+            const refPrice = currentRegime ? currentRegime.price : currentPrice;
+            const refQuality = (currentRegime && currentRegime.avgQuality > 0) ? currentRegime.avgQuality : currentQuality;
+            const ourRefPerceived = computeWeightedPerceivedCost({
+                price: refPrice,
+                standardPrice,
+                linkClassKey,
+                computedQuality: refQuality,
+                expectedQuality,
+                frequency,
+                duration,
+                distance,
+                fromLoungeLevel,
+                toLoungeLevel,
+            }, weights).meanPerceived;
+
+            if (currentRegime && !currentRegime.censored && currentRegime.effectiveAvgLf < 0.985) {
+                // Active network competition calibrated around observed perceived cost:
+                // Higher avg LF (e.g. 97%) implies slightly more edge (~+11%) than lower avg LF (e.g. 80% -> ~+3%)
+                const lfEdge = 1.03 + 0.09 * clamp((currentRegime.effectiveAvgLf - 0.78) / 0.20, 0, 1);
+                virtualRivalPerceivedCost = Math.min(affordableCost * 0.98, ourRefPerceived * lfEdge);
+            } else if (distance >= 1500) {
+                // Brand-new or truly 100%-full long-haul route still faces mild connecting-hub ceiling near affordability
+                virtualRivalPerceivedCost = affordableCost * 0.98;
+            }
+        }
 
         const baseEval = (price, computedQuality) => computeStructuralCaptureFactor({
             price,
@@ -1044,39 +1269,49 @@
             weights,
             rivals,
             directDemandForClass,
+            virtualRivalPerceivedCost,
+            downgradeAlternativePrices,
         });
 
-        const latest = history && history.latest;
         const baseAtCurrent = baseEval(currentPrice, currentQuality);
 
         let effectivePool = Math.max(directDemandForClass || 0, capacity || 0);
+        let anchoredMeanDemandAtRef = null;
         let confidence = 'model';
         let confidenceLabel = 'Model Estimate';
         let anchored = false;
         let isCensoredAtCurrent = false;
+        let regimeAvgLf = null;
 
-        if (latest && latest.capacity > 0) {
-            const latestEval = baseEval(latest.price, latest.quality || currentQuality);
-            const safeCapture = Math.max(0.05, latestEval.capture);
-            isCensoredAtCurrent = latest.censored;
+        if (currentRegime && currentRegime.capacity > 0 && capacity > 0) {
+            const refQuality = currentRegime.avgQuality > 0 ? currentRegime.avgQuality : currentQuality;
+            const regimeEval = baseEval(currentRegime.price, refQuality);
+            const safeCapture = Math.max(0.05, regimeEval.capture);
+            regimeAvgLf = currentRegime.effectiveAvgLf;
+            isCensoredAtCurrent = currentRegime.censored;
 
-            if (latest.censored) {
-                // At 100% LF, true demand is at least capacity / capture; apply conservative 1.18x headroom
-                const impliedFloor = (latest.sold / safeCapture) * 1.18;
-                effectivePool = Math.max(directDemandForClass || 0, impliedFloor);
+            if (currentRegime.censored) {
+                // Truly full across >=80% of weeks (avg LF >= 98.5%): invert at 99% + conservative 8% headroom
+                const targetSold = capacity * 0.99;
+                const invertedMean = invertCappedDemand(targetSold, capacity, sigmaRel) * 1.08;
+                anchoredMeanDemandAtRef = invertedMean;
+                effectivePool = Math.max(directDemandForClass || 0, invertedMean / safeCapture);
                 confidence = 'medium';
-                confidenceLabel = '100% LF (Censored)';
+                confidenceLabel = 'Anchored (100% LF)';
                 anchored = true;
-            } else if (latest.sold > 0) {
-                // Uncensored real observation -> exact anchor passes right through latest.sold!
-                effectivePool = latest.sold / safeCapture;
+            } else if (currentRegime.effectiveAvgLf > 0) {
+                // Uncensored multi-week average LF: invert E[min(D, C)] = observedAvgSold so predict() reproduces Avg LF!
+                const observedSoldAtCurCap = currentRegime.effectiveAvgLf * capacity;
+                const invertedMean = invertCappedDemand(observedSoldAtCurCap, capacity, sigmaRel);
+                anchoredMeanDemandAtRef = invertedMean;
+                effectivePool = invertedMean / safeCapture;
                 anchored = true;
                 if (history.fittedElasticity !== null) {
                     confidence = 'high';
                     confidenceLabel = 'Historical Fit';
                 } else {
                     confidence = 'medium';
-                    confidenceLabel = 'Anchored + Rivals';
+                    confidenceLabel = hasDirectRivals ? 'Anchored + Rivals' : 'Anchored (Avg LF)';
                 }
             }
         }
@@ -1084,23 +1319,29 @@
         function predict(testPrice, testQuality) {
             const q = Number.isFinite(testQuality) ? testQuality : currentQuality;
             const structural = baseEval(testPrice, q);
-            let rawDemand = effectivePool * structural.capture;
+            let meanDemand = effectivePool * structural.capture;
 
             // Blend with fitted historical elasticity when available
-            if (anchored && latest && !latest.censored && latest.sold > 0 && history.fittedElasticity !== null) {
-                const qualityRatio = baseEval(latest.price, q).capture / Math.max(0.05, baseEval(latest.price, latest.quality || currentQuality).capture);
-                const histDemand = latest.sold * Math.pow(Math.max(1, testPrice) / Math.max(1, latest.price), history.fittedElasticity) * qualityRatio;
-                // Weight historical fit 55% near observed prices, fading gracefully far from observed range
-                const priceRatio = Math.abs(Math.log(Math.max(1, testPrice) / Math.max(1, latest.price)));
-                const histWeight = clamp(0.6 * Math.exp(-priceRatio * 1.5), 0.15, 0.6);
-                rawDemand = rawDemand * (1 - histWeight) + histDemand * histWeight;
+            if (anchored && currentRegime && anchoredMeanDemandAtRef > 0 && history.fittedElasticity !== null) {
+                const refQuality = currentRegime.avgQuality > 0 ? currentRegime.avgQuality : currentQuality;
+                const qualityRatio = baseEval(currentRegime.price, q).capture / Math.max(0.05, baseEval(currentRegime.price, refQuality).capture);
+                const histMeanDemand = anchoredMeanDemandAtRef
+                    * Math.pow(Math.max(1, testPrice) / Math.max(1, currentRegime.price), history.fittedElasticity)
+                    * qualityRatio;
+                // Weight historical fit strongly (75%) near observed prices, fading smoothly far away
+                const priceRatio = Math.abs(Math.log(Math.max(1, testPrice) / Math.max(1, currentRegime.price)));
+                const histWeight = clamp(0.75 * Math.exp(-priceRatio * 2.0), 0.25, 0.75);
+                meanDemand = meanDemand * (1 - histWeight) + histMeanDemand * histWeight;
             }
 
-            const soldSeats = capacity > 0 ? clamp(Math.round(rawDemand), 0, capacity) : 0;
-            const lf = capacity > 0 ? soldSeats / capacity : 0;
+            // Expected capped sold seats accounting for weekly demand volatility
+            const expectedSoldExact = capacity > 0 ? expectedCappedDemand(meanDemand, capacity, sigmaRel) : 0;
+            const soldSeats = capacity > 0 ? clamp(Math.round(expectedSoldExact), 0, capacity) : 0;
+            const lf = capacity > 0 ? expectedSoldExact / capacity : 0;
             return {
-                rawDemand,
+                rawDemand: meanDemand,
                 soldSeats,
+                expectedSoldExact,
                 lf,
                 satisfaction: structural.satisfaction,
                 capture: structural.capture,
@@ -1110,7 +1351,7 @@
         // Compute rival perceived-cost parity price against the most competitive active rival
         let rivalParityPrice = null;
         let rivalSummaries = [];
-        if (Array.isArray(rivals) && rivals.length > 0) {
+        if (hasDirectRivals) {
             const ourBaseParams = {
                 price: currentPrice,
                 standardPrice,
@@ -1157,6 +1398,9 @@
             confidenceLabel,
             anchored,
             isCensoredAtCurrent,
+            regimeAvgLf,
+            sigmaRel,
+            empiricalUpperPriceBound: (history && history.empiricalUpperPriceBound) || null,
             effectivePool,
             baseAtCurrent,
             rivalParityPrice,
@@ -1184,14 +1428,22 @@
             };
         }
 
-        const minPrice = Math.max(1, Math.ceil(Math.max(varCostPerPax + 1, standardPrice * 0.45)));
-        const maxPrice = Math.max(minPrice + 20, Math.round(standardPrice * 2.2));
+        const minPrice = Math.max(1, Math.ceil(Math.max(varCostPerPax + 1, standardPrice * 0.35)));
+        let maxPrice = Math.max(minPrice + 20, Math.round(standardPrice * 2.0));
+
+        // Respect empirical failed-hike ceiling: if history ALREADY proved a higher price lost revenue,
+        // do not extrapolate blindly above that tested ceiling!
+        if (demandModel.empiricalUpperPriceBound && demandModel.empiricalUpperPriceBound > minPrice) {
+            maxPrice = Math.min(maxPrice, demandModel.empiricalUpperPriceBound);
+        }
+
         const step = Math.max(1, Math.round((maxPrice - minPrice) / 140));
 
         let best = null;
         const evaluateCandidate = (p) => {
             const pred = demandModel.predict(p, computedQuality);
-            let contribution = (p - varCostPerPax) * pred.soldSeats;
+            const sold = Number.isFinite(pred.expectedSoldExact) ? pred.expectedSoldExact : pred.soldSeats;
+            let contribution = (p - varCostPerPax) * sold;
             // Discourage dropping below 50% LF revocation zone when >= 2 competitors exist
             if (rivalsCount >= 2 && pred.lf < 0.52) {
                 contribution *= 0.65;
@@ -1219,14 +1471,14 @@
 
         const optimalPrice = Math.round(best.price);
 
-        // Safe probe price: when 100% LF censored or far from current price, cap single-cycle jump
+        // Safe probe price: cap single-cycle jumps so real-world experiments stay safe
         let probePrice = optimalPrice;
         if (demandModel.isCensoredAtCurrent) {
             const maxStepUp = Math.round(currentPrice * 1.10);
             const minStepUp = Math.round(currentPrice * 1.05);
             probePrice = clamp(optimalPrice, minStepUp, maxStepUp);
         } else if (demandModel.anchored && currentPrice > 0) {
-            const maxDelta = Math.round(currentPrice * 0.12);
+            const maxDelta = Math.round(currentPrice * 0.08);
             probePrice = clamp(optimalPrice, Math.max(minPrice, currentPrice - maxDelta), currentPrice + maxDelta);
         }
 
@@ -1623,11 +1875,13 @@
                 weights,
                 rivals: rivalsByClass[cls],
                 history: hist,
+                siblingPrices: baselinePrices,
+                siblingCapacity: simCapacity,
             });
             demandModels[cls] = modelForClass;
 
-            if (hist.latest && hist.latest.capacity > 0) {
-                baselineLf[cls] = hist.latest.lf;
+            if (hist.currentRegime && hist.currentRegime.capacity > 0) {
+                baselineLf[cls] = hist.currentRegime.effectiveAvgLf;
             } else if (simCapacity[cls] > 0) {
                 baselineLf[cls] = modelForClass.predict(baselinePrices[cls], baselineQuality).lf;
             } else {
@@ -1690,16 +1944,18 @@
         }
 
         // Summarize overall confidence from active classes
-        const activeConfs = CLASSES
-            .filter(c => state.capacity[c] > 0 && state.demandModels[c])
-            .map(c => state.demandModels[c].confidence);
+        const activeClasses = CLASSES.filter(c => state.capacity[c] > 0 && state.demandModels[c]);
+        const activeConfs = activeClasses.map(c => state.demandModels[c].confidence);
         if (activeConfs.includes('high')) {
             state.overallConfidence = 'high';
             state.overallConfidenceLabel = 'Historical Fit';
         } else if (activeConfs.includes('medium')) {
             state.overallConfidence = 'medium';
-            const anyCensored = CLASSES.some(c => state.capacity[c] > 0 && state.demandModels[c].isCensoredAtCurrent);
-            state.overallConfidenceLabel = anyCensored ? 'Anchored (100% LF)' : 'Anchored + Rivals';
+            const anyCensored = activeClasses.some(c => state.demandModels[c].isCensoredAtCurrent);
+            const anyRivals = activeClasses.some(c => state.rivalsByClass[c].length > 0);
+            state.overallConfidenceLabel = anyCensored
+                ? 'Anchored (100% LF)'
+                : (anyRivals ? 'Anchored + Rivals' : 'Anchored (Avg LF)');
         } else {
             state.overallConfidence = 'model';
             state.overallConfidenceLabel = 'Model Estimate';
@@ -2059,11 +2315,14 @@
             const optSub = opt.probePrice !== opt.optimalPrice
                 ? `Probe: $${opt.probePrice} (${Math.round((opt.probePrice / stdP) * 100)}%)`
                 : `${Math.round((optDisplay / stdP) * 100)}% std`;
+            const avgLfNote = (model && Number.isFinite(model.regimeAvgLf))
+                ? ` | Avg ${Math.round(model.regimeAvgLf * 100)}%`
+                : '';
 
             return `<tr>
-                <td>${meta.label}<span class="bac-sp-sub">${cap} seats | ExpQ ${activeState.expectedQuality[cls]}</span></td>
+                <td>${meta.label}<span class="bac-sp-sub">${cap} seats | ExpQ ${activeState.expectedQuality[cls]}${avgLfNote}</span></td>
                 <td>$${testP}<span class="bac-sp-sub">${Math.round((testP / Math.max(1, stdP)) * 100)}% std</span></td>
-                <td>${parity ? `$${parity}<span class="bac-sp-sub">${Math.round((parity / stdP) * 100)}% std</span>` : '<span class="bac-sp-sub">Monopoly</span>'}</td>
+                <td>${parity ? `$${parity}<span class="bac-sp-sub">${Math.round((parity / stdP) * 100)}% std</span>` : '<span class="bac-sp-sub">No direct</span>'}</td>
                 <td><strong>$${optDisplay}</strong><span class="bac-sp-sub">${optSub}</span></td>
                 <td class="${lfClass}">${lfPct}%<span class="bac-sp-sub">${beText}</span></td>
                 <td><button type="button" class="bac-sp-btn bac-sp-apply-class" data-class="${cls}" data-price="${opt.probePrice}" title="Set ${meta.label} to $${opt.probePrice}">Apply</button></td>
@@ -2408,6 +2667,8 @@
         computeBreakevenLoadFactor,
         computeWeightedPerceivedCost,
         solveRivalParityPrice,
+        expectedCappedDemand,
+        invertCappedDemand,
         analyzeClassHistory,
         computeStructuralCaptureFactor,
         buildClassDemandModel,
