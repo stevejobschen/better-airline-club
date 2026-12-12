@@ -1400,6 +1400,8 @@
             isCensoredAtCurrent,
             regimeAvgLf,
             sigmaRel,
+            referenceQuality: (currentRegime && currentRegime.avgQuality > 0) ? currentRegime.avgQuality : currentQuality,
+            expectedQuality,
             empiricalUpperPriceBound: (history && history.empiricalUpperPriceBound) || null,
             effectivePool,
             baseAtCurrent,
@@ -1431,10 +1433,17 @@
         const minPrice = Math.max(1, Math.ceil(Math.max(varCostPerPax + 1, standardPrice * 0.35)));
         let maxPrice = Math.max(minPrice + 20, Math.round(standardPrice * 2.0));
 
-        // Respect empirical failed-hike ceiling: if history ALREADY proved a higher price lost revenue,
-        // do not extrapolate blindly above that tested ceiling!
+        // Respect empirical failed-hike ceiling; scale proportionally when evaluating a different star quality
         if (demandModel.empiricalUpperPriceBound && demandModel.empiricalUpperPriceBound > minPrice) {
-            maxPrice = Math.min(maxPrice, demandModel.empiricalUpperPriceBound);
+            let scaledBound = demandModel.empiricalUpperPriceBound;
+            if (Number.isFinite(demandModel.referenceQuality) && Number.isFinite(demandModel.expectedQuality) && computedQuality !== demandModel.referenceQuality) {
+                const refQRatio = computeQualityAdjustRatio(demandModel.referenceQuality, demandModel.expectedQuality, 0.75);
+                const newQRatio = computeQualityAdjustRatio(computedQuality, demandModel.expectedQuality, 0.75);
+                if (newQRatio > 0) {
+                    scaledBound = Math.round(scaledBound * (refQRatio / newQRatio));
+                }
+            }
+            maxPrice = Math.min(maxPrice, Math.max(minPrice + 10, scaledBound));
         }
 
         const step = Math.max(1, Math.round((maxPrice - minPrice) / 140));
@@ -1964,7 +1973,7 @@
         return state;
     }
 
-    function recomputeOptimalsForServiceLevel(state, serviceLevel, costOverrides = {}) {
+    function computeOptimalsForServiceLevel(state, serviceLevel, costOverrides = {}) {
         const star = clamp(Math.round(serviceLevel || 1), 1, 5);
         const rawQuality = star * 20;
         const computedQuality = computeLinkQuality(rawQuality, state.airlineServiceQuality, state.avgCondition);
@@ -1974,6 +1983,7 @@
             : state.oilPrice;
         const extraCostPerPax = Number.isFinite(costOverrides.extraCostPerPax) ? costOverrides.extraCostPerPax : 0;
 
+        const optimals = {};
         for (const cls of CLASSES) {
             const varCost = computeVariableCostPerPax({
                 linkClassKey: cls,
@@ -1984,7 +1994,7 @@
                 oilPrice,
                 activeLoungeCount: state.activeLoungeCount,
             }) + extraCostPerPax;
-            state.optimalsByClass[cls] = optimizeClassPrice({
+            optimals[cls] = optimizeClassPrice({
                 demandModel: state.demandModels[cls],
                 standardPrice: state.standardPrices[cls],
                 currentPrice: state.baselinePrices[cls],
@@ -1994,6 +2004,61 @@
                 rivalsCount: state.rivalsByClass[cls].length,
             });
         }
+        return optimals;
+    }
+
+    function recomputeOptimalsForServiceLevel(state, serviceLevel, costOverrides = {}) {
+        state.optimalsByClass = computeOptimalsForServiceLevel(state, serviceLevel, costOverrides);
+        return state.optimalsByClass;
+    }
+
+    /**
+     * Jointly optimizes (Service Star 1..5 + Optimal Y/J/F Prices) so each star tier is judged by
+     * the full profit it unlocks once ticket prices are adjusted for its quality level.
+     */
+    function optimizeStarAndPrices(state, costOverrides = {}, currentUiPrices = null) {
+        const refPrices = currentUiPrices || state.baselinePrices;
+        const options = [];
+        let bestOption = null;
+
+        for (let star = 1; star <= 5; star++) {
+            const optimals = computeOptimalsForServiceLevel(state, star, costOverrides);
+            const optPrices = {};
+            const probePrices = {};
+            for (const cls of CLASSES) {
+                if ((state.capacity[cls] || 0) > 0 && optimals[cls]) {
+                    optPrices[cls] = optimals[cls].optimalPrice;
+                    probePrices[cls] = optimals[cls].probePrice;
+                } else {
+                    optPrices[cls] = refPrices[cls] || state.baselinePrices[cls] || 0;
+                    probePrices[cls] = optPrices[cls];
+                }
+            }
+
+            const simAtOptimal = simulateRouteScenario(state, optPrices, star, costOverrides);
+            const simAtCurrentPrices = simulateRouteScenario(state, refPrices, star, costOverrides);
+
+            const entry = {
+                star,
+                computedQuality: simAtOptimal.computedQuality,
+                optimals,
+                optPrices,
+                probePrices,
+                simAtOptimal,
+                simAtCurrentPrices,
+            };
+            options.push(entry);
+
+            if (!bestOption || entry.simAtOptimal.netProfit > bestOption.simAtOptimal.netProfit) {
+                bestOption = entry;
+            }
+        }
+
+        return {
+            bestStar: bestOption ? bestOption.star : 1,
+            bestOption,
+            options,
+        };
     }
 
     // =========================================================================
@@ -2191,16 +2256,15 @@
         $inline.text(`% of Std: ${parts.join(' | ')}`);
     }
 
-    function applyPricesToPlanLink(pricesObj) {
+    function setPricesInPlanLinkDom(pricesObj) {
         for (const cls of CLASSES) {
             if (Number.isFinite(pricesObj[cls]) && pricesObj[cls] > 0) {
                 $(CLASS_META[cls].inputId).val(Math.round(pricesObj[cls]));
             }
         }
-        renderSimulation();
     }
 
-    function applyServiceLevelToPlanLink(star) {
+    function setServiceLevelInPlanLinkDom(star) {
         const clampedStar = clamp(Math.round(star), 1, 5);
         $('#planLinkServiceLevel').val(clampedStar);
         // Sync the game's visual star icons if present
@@ -2212,6 +2276,21 @@
                 $(this).attr('src', idx < clampedStar ? fillIcon : emptyIcon);
             });
         }
+    }
+
+    function applyPricesToPlanLink(pricesObj) {
+        setPricesInPlanLinkDom(pricesObj);
+        renderSimulation();
+    }
+
+    function applyServiceLevelToPlanLink(star) {
+        setServiceLevelInPlanLinkDom(star);
+        renderSimulation();
+    }
+
+    function applyStarAndPricesToPlanLink(star, pricesObj) {
+        setServiceLevelInPlanLinkDom(star);
+        setPricesInPlanLinkDom(pricesObj);
         renderSimulation();
     }
 
@@ -2258,24 +2337,21 @@
             extraCostPerPax: Number.isFinite(whatIfOverrides.extraCostPerPax) ? whatIfOverrides.extraCostPerPax : 0,
         };
 
-        recomputeOptimalsForServiceLevel(activeState, ui.serviceLevel, effectiveOverrides);
-
         const baselineSim = simulateRouteScenario(activeState, activeState.baselinePrices, activeState.baselineServiceLevel);
         const testSim = simulateRouteScenario(activeState, ui.prices, ui.serviceLevel, effectiveOverrides);
         const profitDelta = testSim.netProfit - baselineSim.netProfit;
         const costDelta = testSim.totalCost - baselineSim.totalCost;
 
-        // Recompute star comparisons at the user's current test prices and cost overrides
-        const starSims = [];
-        let bestStar = 1;
-        let bestStarProfit = Number.NEGATIVE_INFINITY;
-        for (let s = 1; s <= 5; s++) {
-            const sim = simulateRouteScenario(activeState, ui.prices, s, effectiveOverrides);
-            starSims.push({ star: s, sim });
-            if (sim.netProfit > bestStarProfit) {
-                bestStarProfit = sim.netProfit;
-                bestStar = s;
-            }
+        // Jointly optimize (Star 1..5 + Optimal Y/J/F Prices) so each star reflects the pricing power it unlocks
+        const jointStarResult = optimizeStarAndPrices(activeState, effectiveOverrides, ui.prices);
+        const bestStar = jointStarResult.bestStar;
+        const bestJointOption = jointStarResult.bestOption;
+        const bestJointDelta = bestJointOption ? (bestJointOption.simAtOptimal.netProfit - testSim.netProfit) : 0;
+
+        // Reuse the already-computed optimals for the currently selected star level
+        const currentStarOption = jointStarResult.options.find(o => o.star === ui.serviceLevel);
+        if (currentStarOption) {
+            activeState.optimalsByClass = currentStarOption.optimals;
         }
 
         const badgeClass = activeState.overallConfidence === 'high'
@@ -2329,13 +2405,22 @@
             </tr>`;
         }).join('');
 
-        const starsHtml = starSims.map(({ star, sim }) => {
-            const delta = sim.netProfit - testSim.netProfit;
+        const starsHtml = jointStarResult.options.map((optEntry) => {
+            const { star, simAtOptimal, simAtCurrentPrices, optPrices } = optEntry;
+            const jointDelta = simAtOptimal.netProfit - testSim.netProfit;
+            const fixedPriceDelta = simAtCurrentPrices.netProfit - testSim.netProfit;
             const isActive = star === ui.serviceLevel;
             const isBest = star === bestStar;
-            const deltaStr = isActive ? 'current' : formatCurrency(delta, true);
-            return `<span class="bac-sp-star-pill${isActive ? ' active' : ''}${isBest ? ' best' : ''}" data-star="${star}" title="Quality ${sim.computedQuality} | Inflight ${formatCurrency(sim.totalInflightCost)}/wk | Net ${formatCurrency(sim.netProfit)}/wk">
-                ${star}★ (Q${sim.computedQuality}) ${isBest ? '✓ ' : ''}<span class="${delta > 0 ? 'bac-sp-pos' : (delta < 0 ? 'bac-sp-neg' : '')}">${deltaStr}</span>
+            const optPriceLabel = CLASSES
+                .filter(c => activeState.capacity[c] > 0)
+                .map(c => `${CLASS_META[c].code} $${optPrices[c]}`)
+                .join(' / ');
+            const deltaStr = isActive
+                ? (Math.abs(jointDelta) >= 100 ? `cur (opt ${formatCurrency(jointDelta, true)})` : 'current')
+                : formatCurrency(jointDelta, true);
+            const titleText = `Joint optimal (${optPriceLabel}): Net ${formatCurrency(simAtOptimal.netProfit)}/wk (${formatCurrency(jointDelta, true)}) | At current prices only: ${formatCurrency(simAtCurrentPrices.netProfit)}/wk (${formatCurrency(fixedPriceDelta, true)}) | Inflight ${formatCurrency(simAtOptimal.totalInflightCost)}/wk`;
+            return `<span class="bac-sp-star-pill${isActive ? ' active' : ''}${isBest ? ' best' : ''}" data-star="${star}" title="${titleText}">
+                ${star}★ (Q${simAtOptimal.computedQuality}) ${isBest ? '✓ ' : ''}<span class="${jointDelta > 0 ? 'bac-sp-pos' : (jointDelta < 0 ? 'bac-sp-neg' : '')}">${deltaStr}</span>
             </span>`;
         }).join('');
 
@@ -2365,6 +2450,9 @@
         const profitDeltaClass = profitDelta > 0 ? 'bac-sp-pos' : (profitDelta < 0 ? 'bac-sp-neg' : '');
         const satPct = Math.round(testSim.avgSatisfaction * 100);
         const loyalEffPct = Math.round(Math.max(testSim.avgSatisfaction - 0.6, 0) * 250);
+        const bestJointBtnTitle = bestJointOption
+            ? `Switch to ${bestStar}★ (Q${bestJointOption.computedQuality}) and apply its optimal prices (${CLASSES.filter(c => activeState.capacity[c] > 0).map(c => `${CLASS_META[c].code} $${bestJointOption.optPrices[c]}`).join(' / ')}) — est. ${formatCurrency(bestJointDelta, true)}/wk vs current test`
+            : 'Apply best service star level and prices';
 
         $panel.html(`
             <div class="bac-sp-header" id="bacSpToggleHeader">
@@ -2419,11 +2507,12 @@
                         <div class="bac-sp-stat-val ${profitDeltaClass}">${formatCurrency(profitDelta, true)}</div>
                     </div>
                 </div>
-                <div class="bac-sp-stars" title="Click a star tier to test its inflight supply cost vs quality pricing power">
+                <div class="bac-sp-stars" title="Joint (Star + Optimal Prices) comparison. Click a star pill to switch service level.">
                     ${starsHtml}
                 </div>
                 <div class="bac-sp-actions">
-                    <button type="button" class="bac-sp-btn bac-sp-btn-primary" id="bacSpApplyProbe">Apply Recommended</button>
+                    <button type="button" class="bac-sp-btn bac-sp-btn-primary" id="bacSpApplyBestJoint" title="${bestJointBtnTitle}">Apply Best (${bestStar}★ + Prices)</button>
+                    <button type="button" class="bac-sp-btn" id="bacSpApplyProbe">Apply Recommended</button>
                     <button type="button" class="bac-sp-btn" id="bacSpApplyOpt">Apply Full Optimal</button>
                     <button type="button" class="bac-sp-btn" id="bacSpApplyParity">Match Rival Parity</button>
                     <button type="button" class="bac-sp-btn" id="bacSpResetPrices">Reset Current</button>
@@ -2466,6 +2555,12 @@
             }
         });
 
+        $('#bacSpApplyBestJoint').off('click').on('click', function() {
+            if (bestJointOption) {
+                applyStarAndPricesToPlanLink(bestJointOption.star, bestJointOption.optPrices);
+            }
+        });
+
         $('#bacSpApplyProbe').off('click').on('click', function() {
             const target = {};
             for (const cls of CLASSES) {
@@ -2499,8 +2594,7 @@
 
         $('#bacSpResetPrices').off('click').on('click', function() {
             whatIfOverrides = { oilPrice: null, extraWeeklyCost: 0, extraCostPerPax: 0 };
-            applyPricesToPlanLink(activeState.baselinePrices);
-            applyServiceLevelToPlanLink(activeState.baselineServiceLevel);
+            applyStarAndPricesToPlanLink(activeState.baselineServiceLevel, activeState.baselinePrices);
         });
     }
 
@@ -2673,6 +2767,7 @@
         computeStructuralCaptureFactor,
         buildClassDemandModel,
         optimizeClassPrice,
+        optimizeStarAndPrices,
         simulateRouteScenario,
         buildRouteState,
         refreshSmartPricingForLink,
